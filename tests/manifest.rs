@@ -138,7 +138,7 @@ fn the_unix_socket_regime_is_stated_outward_and_never_in_the_manifest() {
         .as_str()
         .expect("explain states the regime");
     assert!(
-        regime.starts_with("enforced by") || regime.starts_with("unenforced:"),
+        regime.starts_with("enforced by") || regime.starts_with("unenforced, a named residual:"),
         "{regime}"
     );
     // `explain` opens no record of its own, so the only run this fixture has is the launch above.
