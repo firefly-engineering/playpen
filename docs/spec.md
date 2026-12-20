@@ -723,8 +723,12 @@ subtraction.
   allows. Landlock is allow-only, and a grant on a directory covers everything beneath it, so it
   cannot express a subtraction. On Linux a launch whose profile carries an exclusion refuses with
   `refusal.mechanism.unavailable`, naming it, rather than grant what the policy took away. A named
-  asymmetry ([§15.4](#154-named-asymmetries), item 8); whether Linux ever gets them is
-  [#127](https://github.com/firefly-engineering/playpen/issues/127).
+  asymmetry ([§15.4](#154-named-asymmetries), item 8).
+- **Linux gets them only from a kernel mechanism that can deny a subpath**, never by granting an
+  excluded path's siblings one by one at launch: that makes the root unlistable and anything
+  created beside them later unreachable.
+  [#127](https://github.com/firefly-engineering/playpen/issues/127) tracks the candidate,
+  Landlock's proposed `LANDLOCK_ADD_RULE_NO_INHERIT`.
 
 ### 8.5 Symlinks
 
