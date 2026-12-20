@@ -63,45 +63,83 @@ pub fn roots(policy: &Policy, selected: &Profile) -> Result<Vec<PathGrant>, Refu
 /// the same).
 const MAX_LINKS: usize = 40;
 
-/// The grants on `named` and every link after it, where `named` is a symlink: read-only, each link
-/// alone ([spec §8.5]). The mechanism enforces on the resolved path, which the caller grants, and
-/// Seatbelt checks a path against each link it passes on the way, so every link in a chain is
-/// granted. Each is located through its resolved parent, since an ancestor can be a link too and
-/// the mechanism sees the real path of the link itself.
+/// The grants on every link met while resolving `named`, whether in an ancestor, in `named`
+/// itself, or in a link's target: read-only, each link alone, granted once at its own resolved
+/// location ([spec §8.5]). The mechanism enforces on the resolved path, which the caller grants,
+/// and Seatbelt checks a path against each link it passes on the way, so every link met during
+/// resolution is granted.
 ///
 /// [spec §8.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#85-symlinks
 fn link(named: &Path, from: &str) -> Result<Vec<PathGrant>, Refusal> {
+    use std::path::Component;
+
+    enum Step {
+        Root,
+        Parent,
+        Normal(OsString),
+    }
+
+    let push_components = |stack: &mut Vec<Step>, path: &Path| {
+        for component in path.components().rev() {
+            match component {
+                Component::RootDir => stack.push(Step::Root),
+                Component::ParentDir => stack.push(Step::Parent),
+                Component::Normal(part) => stack.push(Step::Normal(part.to_os_string())),
+                Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+
     let unavailable = |e: std::io::Error| {
         Refusal::new(
             Code::RootMissing,
             format!("{from}: link {} is unavailable: {e}", named.display()),
         )
     };
-    let mut grants = Vec::new();
-    let mut current = named.to_owned();
-    while current
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
-        if grants.len() == MAX_LINKS {
-            return Err(unavailable(std::io::Error::other(
-                "too many levels of links",
-            )));
+
+    let mut grants: Vec<PathGrant> = Vec::new();
+    let mut resolved = PathBuf::new();
+    let mut stack = Vec::new();
+    let mut followed = 0usize;
+    push_components(&mut stack, named);
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Root => {
+                resolved.clear();
+                resolved.push(Component::RootDir);
+            }
+            Step::Parent => {
+                resolved.pop();
+            }
+            Step::Normal(name) => {
+                let candidate = resolved.join(&name);
+                let meta = candidate.symlink_metadata().map_err(unavailable)?;
+                if meta.file_type().is_symlink() {
+                    if followed == MAX_LINKS {
+                        return Err(unavailable(std::io::Error::other(
+                            "too many levels of links",
+                        )));
+                    }
+                    followed += 1;
+                    let target = std::fs::read_link(&candidate).map_err(unavailable)?;
+                    if !grants.iter().any(|grant| grant.path == candidate) {
+                        grants.push(PathGrant {
+                            path: candidate,
+                            access: Access::Read,
+                            scope: Scope::Literal,
+                            from: from.to_owned(),
+                            state_derived: false,
+                        });
+                    }
+                    // A relative target resolves against the link's own directory, which `resolved`
+                    // already holds; an absolute target starts with `Step::Root` and resets it.
+                    push_components(&mut stack, &target);
+                } else {
+                    resolved = candidate;
+                }
+            }
         }
-        let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
-            break;
-        };
-        let parent = parent.canonicalize().map_err(unavailable)?;
-        let next = std::fs::read_link(&current).map_err(unavailable)?;
-        grants.push(PathGrant {
-            path: parent.join(name),
-            access: Access::Read,
-            scope: Scope::Literal,
-            from: from.to_owned(),
-            state_derived: false,
-        });
-        // A relative target is relative to the link's own directory.
-        current = parent.join(next);
     }
     Ok(grants)
 }
@@ -710,18 +748,152 @@ mod tests {
         }
     }
 
+    /// A temporary directory addressed by its resolved path, so an ancestor link on the host's
+    /// temp directory (such as `/var` on macOS) does not enter the grant count under test.
+    struct ResolvedDir {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl ResolvedDir {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let path = dir.path().canonicalize().expect("canonical");
+            Self { _dir: dir, path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
     fn roots_of(root: &Path) -> Vec<PathGrant> {
         let policy = policy(root);
         roots(&policy, &policy.profiles["p"]).expect("resolves")
     }
 
+    fn literal_grant(path: PathBuf, from: &str) -> PathGrant {
+        PathGrant {
+            path,
+            access: Access::Read,
+            scope: Scope::Literal,
+            from: from.into(),
+            state_derived: false,
+        }
+    }
+
+    /// Seatbelt checks a path against every link it passes, including links in ancestors of a
+    /// plain directory root ([spec §8.5]).
+    ///
+    /// [spec §8.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#85-symlinks
+    #[test]
+    fn a_root_beneath_an_ancestor_link_grants_the_ancestor_link() {
+        let real = ResolvedDir::new();
+        let ws = real.path().join("ws");
+        std::fs::create_dir(&ws).expect("mkdir ws");
+        let links = ResolvedDir::new();
+        let ancestor = links.path().join("alias");
+        std::os::unix::fs::symlink(real.path(), &ancestor).expect("symlink");
+
+        let grants = roots_of(&ancestor.join("ws"));
+        assert_eq!(
+            grants,
+            [
+                literal_grant(ancestor, "workspace:w.roots[0]"),
+                PathGrant {
+                    path: ws,
+                    access: Access::ReadWrite,
+                    scope: Scope::Subtree,
+                    from: "workspace:w.roots[0]".into(),
+                    state_derived: false,
+                },
+            ]
+        );
+    }
+
+    /// A link whose target passes through another link — including via relative segments resolved
+    /// against the link's own directory — grants every link met on the way at its resolved path.
+    #[test]
+    fn a_link_whose_target_passes_through_another_link_grants_both() {
+        let base = ResolvedDir::new();
+        let ws = base.path().join("real/ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let sub = base.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir sub");
+
+        let mid = base.path().join("mid");
+        std::os::unix::fs::symlink("real", &mid).expect("symlink mid");
+        let entry = sub.join("entry");
+        std::os::unix::fs::symlink("../mid/ws", &entry).expect("symlink entry");
+
+        let grants = roots_of(&entry);
+        assert_eq!(
+            grants,
+            [
+                literal_grant(entry, "workspace:w.roots[0]"),
+                literal_grant(mid, "workspace:w.roots[0]"),
+                PathGrant {
+                    path: ws,
+                    access: Access::ReadWrite,
+                    scope: Scope::Subtree,
+                    from: "workspace:w.roots[0]".into(),
+                    state_derived: false,
+                },
+            ]
+        );
+    }
+
+    /// A link met more than once during one walk is still granted once.
+    #[test]
+    fn a_link_visited_more_than_once_is_granted_once() {
+        let base = ResolvedDir::new();
+        let ws = base.path().join("real/ws");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        let alias = base.path().join("alias");
+        std::os::unix::fs::symlink(base.path().join("real"), &alias).expect("symlink alias");
+        let reentry = base.path().join("real/reentry");
+        std::os::unix::fs::symlink(alias.join("ws"), &reentry).expect("symlink reentry");
+
+        let grants = roots_of(&alias.join("reentry"));
+        assert_eq!(
+            grants,
+            [
+                literal_grant(alias, "workspace:w.roots[0]"),
+                literal_grant(reentry, "workspace:w.roots[0]"),
+                PathGrant {
+                    path: ws,
+                    access: Access::ReadWrite,
+                    scope: Scope::Subtree,
+                    from: "workspace:w.roots[0]".into(),
+                    state_derived: false,
+                },
+            ]
+        );
+    }
+
+    /// A symlink loop refuses with `refusal.root.missing` rather than hanging, both through
+    /// `roots` and inside `link`'s own walk.
+    #[test]
+    fn a_link_loop_is_refused_as_missing_root() {
+        let base = ResolvedDir::new();
+        let (a, b) = (base.path().join("a"), base.path().join("b"));
+        std::os::unix::fs::symlink(&b, &a).expect("symlink a");
+        std::os::unix::fs::symlink(&a, &b).expect("symlink b");
+
+        let direct = link(&a, "workspace:w.roots[0]").expect_err("link loop refused");
+        assert_eq!(direct.code, Code::RootMissing);
+
+        let policy = policy(&a);
+        let through_roots = roots(&policy, &policy.profiles["p"]).expect_err("roots loop refused");
+        assert_eq!(through_roots.code, Code::RootMissing);
+    }
+
     #[test]
     fn a_root_is_granted_at_its_resolved_path() {
-        let dir = tempfile::TempDir::new().expect("root");
+        let dir = ResolvedDir::new();
         let grants = roots_of(dir.path());
-        let resolved = dir.path().canonicalize().expect("canonical");
         assert_eq!(grants.len(), 1, "{grants:?}");
-        assert_eq!(grants[0].path, resolved);
+        assert_eq!(grants[0].path, dir.path());
         assert_eq!(grants[0].access, Access::ReadWrite);
         assert_eq!(grants[0].scope, Scope::Subtree);
         assert_eq!(grants[0].from, "workspace:w.roots[0]");
@@ -730,25 +902,19 @@ mod tests {
     /// The link itself is granted read-only, alone; its target at the root's mode, as a subtree.
     #[test]
     fn a_root_named_by_a_link_grants_the_link_and_its_target() {
-        let target = tempfile::TempDir::new().expect("target");
-        let links = tempfile::TempDir::new().expect("links");
+        let target = ResolvedDir::new();
+        let links = ResolvedDir::new();
         let link = links.path().join("current");
         std::os::unix::fs::symlink(target.path(), &link).expect("symlink");
         let grants = roots_of(&link);
-        let resolved = target.path().canonicalize().expect("canonical");
-        let named = links
-            .path()
-            .canonicalize()
-            .expect("canonical")
-            .join("current");
         assert_eq!(grants.len(), 2, "{grants:?}");
-        assert!(grants.iter().any(|g| g.path == resolved
+        assert!(grants.iter().any(|g| g.path == target.path()
             && g.access == Access::ReadWrite
             && g.scope == Scope::Subtree));
         assert!(
             grants
                 .iter()
-                .any(|g| g.path == named && g.access == Access::Read && g.scope == Scope::Literal)
+                .any(|g| g.path == link && g.access == Access::Read && g.scope == Scope::Literal)
         );
         assert!(grants.iter().all(|g| g.from == "workspace:w.roots[0]"));
     }
@@ -756,19 +922,18 @@ mod tests {
     /// Seatbelt checks a path against every link it passes, so each link in a chain is granted.
     #[test]
     fn a_root_named_through_a_chain_of_links_grants_every_link() {
-        let target = tempfile::TempDir::new().expect("target");
-        let links = tempfile::TempDir::new().expect("links");
+        let target = ResolvedDir::new();
+        let links = ResolvedDir::new();
         let (first, second) = (links.path().join("first"), links.path().join("second"));
         std::os::unix::fs::symlink(target.path(), &second).expect("symlink");
         std::os::unix::fs::symlink(&second, &first).expect("symlink");
         let grants = roots_of(&first);
-        let dir = links.path().canonicalize().expect("canonical");
         let literal: Vec<_> = grants
             .iter()
             .filter(|g| g.scope == Scope::Literal)
             .map(|g| g.path.clone())
             .collect();
-        assert_eq!(literal, [dir.join("first"), dir.join("second")]);
+        assert_eq!(literal, [first, second]);
         assert_eq!(grants.len(), 3, "{grants:?}");
     }
 
@@ -789,15 +954,15 @@ mod tests {
     /// [spec §8.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#83-toolchain
     #[test]
     fn toolchain_roots_are_read_only_with_provenance() {
-        let first = tempfile::TempDir::new().expect("first");
-        let second = tempfile::TempDir::new().expect("second");
+        let first = ResolvedDir::new();
+        let second = ResolvedDir::new();
         let policy = with_toolchain(&[first.path(), second.path()]);
         let grants = toolchain("p", &policy.profiles["p"]).expect("resolves");
         let expected: Vec<_> = [&first, &second]
             .iter()
             .enumerate()
             .map(|(i, dir)| PathGrant {
-                path: dir.path().canonicalize().expect("canonical"),
+                path: dir.path().to_path_buf(),
                 access: Access::Read,
                 scope: Scope::Subtree,
                 from: format!("profile:p.toolchain[{i}]"),
@@ -811,8 +976,8 @@ mod tests {
     /// granted.
     #[test]
     fn a_toolchain_root_named_by_a_link_grants_the_link_and_its_target() {
-        let keg = tempfile::TempDir::new().expect("keg");
-        let opt = tempfile::TempDir::new().expect("opt");
+        let keg = ResolvedDir::new();
+        let opt = ResolvedDir::new();
         let link = opt.path().join("git");
         std::os::unix::fs::symlink(keg.path(), &link).expect("symlink");
         let policy = with_toolchain(&[&link]);
@@ -823,6 +988,34 @@ mod tests {
             grants
                 .iter()
                 .any(|g| g.scope == Scope::Literal && g.path.ends_with("git"))
+        );
+    }
+
+    /// A toolchain root beneath an ancestor link grants the ancestor link too, because toolchain
+    /// roots share the same link walk as brought roots.
+    #[test]
+    fn a_toolchain_root_beneath_a_link_grants_the_ancestor_link() {
+        let real = ResolvedDir::new();
+        let tool = real.path().join("bin");
+        std::fs::create_dir(&tool).expect("mkdir bin");
+        let links = ResolvedDir::new();
+        let ancestor = links.path().join("alias");
+        std::os::unix::fs::symlink(real.path(), &ancestor).expect("symlink");
+
+        let policy = with_toolchain(&[&ancestor.join("bin")]);
+        let grants = toolchain("p", &policy.profiles["p"]).expect("resolves");
+        assert_eq!(
+            grants,
+            [
+                literal_grant(ancestor, "profile:p.toolchain[0]"),
+                PathGrant {
+                    path: tool,
+                    access: Access::Read,
+                    scope: Scope::Subtree,
+                    from: "profile:p.toolchain[0]".into(),
+                    state_derived: false,
+                },
+            ]
         );
     }
 

@@ -398,3 +398,92 @@ fn a_root_named_through_a_chain_of_links_is_usable_from_inside() {
     assert_eq!(probe_outside(&["read", through])["ok"], true);
     assert_eq!(fx.probe_under(&policy, &["read", through])["ok"], true);
 }
+
+/// Run `target` inside a policy declaring `root` as its sole read-write workspace root.
+fn run_with_single_root(
+    fx: &Fixture,
+    policy_name: &str,
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    target: &str,
+) -> std::process::Output {
+    let policy = fx.policy_named(
+        policy_name,
+        &json!({
+            "version": 1,
+            "workspaces": {"w": {"roots": [{"path": root, "mode": "readwrite"}]}},
+            "profiles": {"p": {"workspaces": ["w"], "toolchain": []}},
+        }),
+    );
+    fx.run_under(&policy, &[target])
+        .current_dir(cwd)
+        .output()
+        .expect("playpen")
+}
+
+/// A root declared beneath an ancestor link can run a target by the policy's name ([spec §8.5]).
+///
+/// [spec §8.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#85-symlinks
+#[test]
+fn a_root_declared_through_an_ancestor_link_runs_a_target_by_that_name() {
+    let fx = Fixture::new();
+    let real = TempDir::new().expect("real");
+    let real_resolved = real.path().canonicalize().expect("canonical");
+    let ws = real_resolved.join("ws");
+    std::fs::create_dir(&ws).expect("mkdir ws");
+    runnable(&ws);
+
+    let links = TempDir::new().expect("links");
+    let links_resolved = links.path().canonicalize().expect("canonical");
+    let alias = links_resolved.join("alias");
+    std::os::unix::fs::symlink(&real_resolved, &alias).expect("symlink");
+
+    let named_root = alias.join("ws");
+    let target = named_root.join("true");
+    let target = target.to_str().unwrap();
+    assert_eq!(
+        probe_outside(&["exec", target])["ok"],
+        true,
+        "runnable outside through ancestor link"
+    );
+    let output = run_with_single_root(&fx, "ancestor-link.json", &named_root, &ws, target);
+    assert!(
+        output.status.success(),
+        "target through ancestor link failed: {output:?} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// On macOS, `/tmp` is a link to `/private/tmp`: a root declared under `/tmp` runs a target named
+/// under `/tmp`, while a root declared under `/private/tmp` never names `/tmp` and still refuses
+/// a target given through `/tmp` (#161).
+#[test]
+#[cfg(target_os = "macos")]
+fn a_root_under_tmp_runs_by_that_name_while_private_tmp_refuses_unnamed_tmp() {
+    let fx = Fixture::new();
+    let tmp = TempDir::new_in("/tmp").expect("tmp");
+    let ws_via_tmp = tmp.path().join("ws");
+    std::fs::create_dir(&ws_via_tmp).expect("mkdir ws");
+    runnable(&ws_via_tmp);
+    let ws_resolved = ws_via_tmp.canonicalize().expect("canonical");
+    let target_via_tmp = ws_via_tmp.join("true");
+    let target = target_via_tmp.to_str().unwrap();
+    assert_eq!(
+        probe_outside(&["exec", target])["ok"],
+        true,
+        "runnable outside through /tmp"
+    );
+
+    // Policy names `/tmp/.../ws`; target `/tmp/.../ws/true` runs.
+    let output = run_with_single_root(&fx, "via-tmp.json", &ws_via_tmp, &ws_resolved, target);
+    assert!(
+        output.status.success(),
+        "target under /tmp root failed: {output:?} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Policy names `/private/tmp/.../ws`; target `/tmp/.../ws/true` is refused because the policy
+    // never names `/tmp`.
+    let output = run_with_single_root(&fx, "via-private.json", &ws_resolved, &ws_resolved, target);
+    assert_refused(&output, "refusal.target.exec");
+}

@@ -732,10 +732,13 @@ subtraction.
 
 ### 8.5 Symlinks
 
-Where policy names a stable symlink, playpen **resolves it at launch and grants both the link and
-its target**, because the mechanism enforces on the resolved path. A stale link produces a loud
-refusal naming the path (`refusal.root.missing`), never an agent that starts and cannot find its
-own binary. Policy names stable links (`/opt/homebrew/bin/claude`) and never versioned paths.
+Where policy names a stable symlink — or a path with symlinks in its ancestors, such as `/tmp` on
+macOS — playpen **resolves it at launch and grants every link met on the way as well as the
+resolved target**, because the mechanism enforces on the resolved path and Seatbelt checks each
+link crossed to reach it. Each link grant is read-only and literal, covering the link alone so
+nothing else beneath its target becomes reachable. A stale link or loop produces a loud refusal
+naming the path (`refusal.root.missing`), never an agent that starts and cannot find its own
+binary. Policy names stable links (`/opt/homebrew/bin/claude`) and never versioned paths.
 
 ### 8.6 The floor self-test
 
