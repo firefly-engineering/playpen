@@ -37,6 +37,24 @@ A commit is releasable only when, on **one macOS and one Linux reference host**:
 The release notes name each reference host (OS version, and on Linux the kernel and its Landlock
 ABI), the commit, and the two summary lines.
 
+## The Homebrew formula follows the tag
+
+[`Formula/playpen.rb`](../Formula/playpen.rb) is head-only until the first tag. Once a release is
+tagged, commit to `main`, which is the tap:
+
+1. The formula's stable `url`, the tag's source archive
+   (`https://github.com/firefly-engineering/playpen/archive/refs/tags/<tag>.tar.gz`), and the
+   `sha256` of that archive as downloaded. `head` stays. For the first release, also drop the
+   formula's head-only comment.
+2. For the first release, [`docs/install.md`](install.md#homebrew) installs with a plain
+   `brew install`: drop `--HEAD`, and the sentence saying the formula builds `main`.
+
+Then, on a host with the tap, `brew update`, `brew upgrade firefly-engineering/playpen/playpen` and
+`brew test firefly-engineering/playpen/playpen` must pass. For the first release, run
+`brew uninstall playpen` and `brew install firefly-engineering/playpen/playpen` in place of the
+upgrade: `brew upgrade` counts a `--HEAD` install of a head-only formula as current, so the test
+would pass on the old build. The first release's notes tell operators to reinstall the same way.
+
 ## A reference host
 
 A reference host is one on which no row skips, so it holds every precondition the suite probes
