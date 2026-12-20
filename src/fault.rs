@@ -75,22 +75,37 @@ impl Fault {
     /// and run destructors on a process that has just declared itself broken.
     pub fn abort(&self, run: &RunId, agent: libc::pid_t, record: impl FnOnce(&Fault)) -> ! {
         self.declare(run, agent, record);
-        // The supervisor holds every signal it waits on and installs a handler for each, so
-        // `SIGABRT` is both blocked and caught here. Reset it and unblock it rather than trusting
-        // `abort` to override both.
-        // SAFETY: a zeroed sigaction with `SIG_DFL` is valid; the set is initialised before use.
-        unsafe {
-            let mut default: libc::sigaction = std::mem::zeroed();
-            default.sa_sigaction = libc::SIG_DFL;
-            libc::sigaction(libc::SIGABRT, &default, std::ptr::null_mut());
-            let mut set = std::mem::zeroed::<libc::sigset_t>();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, libc::SIGABRT);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::raise(libc::SIGABRT);
-            // `SIGABRT` at its default action, unblocked, does not return.
-            libc::_exit(134)
-        }
+        raise_sigabrt()
+    }
+
+    /// Declare a fault that belongs to no run (`explain`, which launches nothing and opens no
+    /// record), then die by `SIGABRT` ([ADR 0024]).
+    ///
+    /// [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
+    pub fn abort_without_run(&self) -> ! {
+        let line = format!("{self}\n");
+        // Nothing useful can be done if stderr itself is gone.
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        raise_sigabrt()
+    }
+}
+
+/// Reset and unblock `SIGABRT`, then raise it. The supervisor holds every signal it waits on and
+/// installs a handler for each, so `SIGABRT` can be both blocked and caught; resetting both avoids
+/// trusting `abort(3)` to override them.
+fn raise_sigabrt() -> ! {
+    // SAFETY: a zeroed sigaction with `SIG_DFL` is valid; the set is initialised before use.
+    unsafe {
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGABRT, &default, std::ptr::null_mut());
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGABRT);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(libc::SIGABRT);
+        // `SIGABRT` at its default action, unblocked, does not return.
+        libc::_exit(134)
     }
 }
 

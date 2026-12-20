@@ -695,3 +695,215 @@ fn explain_states_that_a_profile_with_no_route_runs_no_proxy() {
         "no route was stated"
     );
 }
+
+#[cfg(target_os = "macos")]
+fn host_for(fx: &Fixture) -> playpen::launch::Host {
+    playpen::launch::Host {
+        cwd: Ok(fx.root().to_owned()),
+        state: playpen::record::state_dir(Some(fx.state_home().as_os_str().to_owned()), None),
+        policies: playpen::policy::SearchPath::of(Vec::new()),
+        profile: None,
+        executable: std::env::current_exe(),
+        env: Vec::new(),
+        floor: common::dedicated_floor(),
+    }
+}
+
+/// Synthetic `log show --style ndjson` output carrying only its filter banner (which echoes
+/// `marker`) and an empty summary, so tests prove the banner is never mistaken for a denial.
+#[cfg(target_os = "macos")]
+fn empty_log_show(marker: &str) -> String {
+    format!(
+        "Filtering the log data using \"sender == \\\"Sandbox\\\" AND \
+         composedMessage CONTAINS \\\"{marker}\\\"\"\n\
+         Skipping info and debug messages, pass --info and/or --debug to include.\n\
+         {{\"count\":0,\"finished\":1}}\n"
+    )
+}
+
+/// On macOS, `explain --run` establishes that this host's unified log keeps Sandbox denials before
+/// presenting a `log show` query ([#167]). With the log channel injected (no real `log`), when the
+/// provoked marker appears — even after a poll that only returned the banner — both the human and
+/// JSON forms present the query as usual.
+///
+/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
+#[test]
+#[cfg(target_os = "macos")]
+fn explain_run_presents_the_query_when_the_log_keeps_the_marker() {
+    use std::time::Duration;
+
+    use playpen::explain::{Args, LogChannel, explain_with};
+
+    let fx = Fixture::new();
+    let output = fx
+        .run(&[&os_bin("sh"), "-c", "exit 0"])
+        .output()
+        .expect("playpen");
+    assert!(output.status.success(), "{output:?}");
+    let id = fx.run_ids().pop().expect("a record");
+    let host = host_for(&fx);
+
+    for json in [false, true] {
+        let mut provoked: Option<PathBuf> = None;
+        let mut polls = 0usize;
+        let mut out = Vec::new();
+        {
+            let mut channel = LogChannel {
+                provoke: Box::new(|path| {
+                    // The probe must hand `provoke` an existing unique file on disk, since
+                    // Seatbelt reports ENOENT before file-read-data for a missing path.
+                    assert!(path.is_file(), "marker path must exist: {}", path.display());
+                    provoked = Some(path.to_owned());
+                    Ok(())
+                }),
+                show: Box::new(|marker| {
+                    polls += 1;
+                    // First poll: banner + empty summary only. Second poll: real ndjson denial.
+                    if polls == 1 {
+                        Ok(empty_log_show(marker))
+                    } else {
+                        let entry = serde_json::json!({
+                            "timestamp": "2026-12-20 22:00:00.000000+0000",
+                            "eventMessage": format!("Sandbox: cat(42) deny(1) file-read-data {marker}"),
+                        });
+                        Ok(format!("{entry}\n{{\"count\":1,\"finished\":1}}\n"))
+                    }
+                }),
+                deadline: Duration::from_secs(1),
+                poll_every: Duration::from_millis(5),
+            };
+            explain_with(&Args::for_run(&id, json), &host, &mut out, &mut channel)
+                .expect("marker was found, so explain succeeds");
+        }
+        let marker = provoked.expect("provoke ran");
+        assert!(
+            !marker.exists(),
+            "the throwaway marker file is removed after the probe: {}",
+            marker.display()
+        );
+        assert_eq!(polls, 2, "banner alone did not pass; second poll succeeded");
+        let rendered = String::from_utf8(out).expect("utf-8");
+        if json {
+            let parsed: Value = serde_json::from_str(&rendered).expect("JSON");
+            let command = parsed["denials"].as_str().expect("denials command");
+            assert!(command.starts_with("/usr/bin/log show "), "{command}");
+        } else {
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.starts_with("denials ") && line.contains("/usr/bin/log show ")),
+                "{rendered}"
+            );
+        }
+    }
+}
+
+/// On macOS, when the provoked marker never appears in `log show` before the deadline — even when
+/// `log show` echoes the marker path in its filter banner — `explain --run` faults naming the
+/// cause and writes nothing to stdout, in both human and JSON forms ([#167]).
+///
+/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
+#[test]
+#[cfg(target_os = "macos")]
+fn explain_run_faults_when_the_log_does_not_keep_the_marker() {
+    use std::time::Duration;
+
+    use playpen::code::Code;
+    use playpen::explain::{Args, Error, LogChannel, explain_with};
+
+    let fx = Fixture::new();
+    let output = fx
+        .run(&[&os_bin("sh"), "-c", "exit 0"])
+        .output()
+        .expect("playpen");
+    assert!(output.status.success(), "{output:?}");
+    let id = fx.run_ids().pop().expect("a record");
+    let host = host_for(&fx);
+
+    for json in [false, true] {
+        let mut provoked: Option<PathBuf> = None;
+        let mut polls = 0usize;
+        let mut out = Vec::new();
+        let err = {
+            let mut channel = LogChannel {
+                provoke: Box::new(|path| {
+                    provoked = Some(path.to_owned());
+                    Ok(())
+                }),
+                show: Box::new(|marker| {
+                    polls += 1;
+                    Ok(empty_log_show(marker))
+                }),
+                deadline: Duration::from_millis(30),
+                poll_every: Duration::from_millis(5),
+            };
+            explain_with(&Args::for_run(&id, json), &host, &mut out, &mut channel)
+                .expect_err("missing marker must fault")
+        };
+        let marker = provoked.expect("provoke ran");
+        assert!(
+            !marker.exists(),
+            "marker file is cleaned up even on fault: {}",
+            marker.display()
+        );
+        assert!(polls >= 1, "log show was polled");
+        assert!(
+            out.is_empty(),
+            "a fault writes nothing to stdout: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let Error::Fault(fault) = err else {
+            panic!("expected a fault, got {err:?}");
+        };
+        assert_eq!(fault.code, Code::BugLogUnpersisted);
+        assert_eq!(
+            fault.message(),
+            "this host's unified log does not keep Sandbox denials; see #162"
+        );
+    }
+}
+
+/// A run that never launched has no `log show` query to present, and `explain --list` presents
+/// none either, so neither probes the log channel ([#167]).
+///
+/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
+#[test]
+#[cfg(target_os = "macos")]
+fn explain_skips_the_log_probe_when_no_query_is_presented() {
+    use std::time::Duration;
+
+    use playpen::explain::{Args, LogChannel, explain_with};
+
+    let fx = Fixture::new();
+    let refused_id = assert_refused(
+        &fx.playpen(&["run", "--profile", "p", "--agent", "nobody", "--", "x"])
+            .output()
+            .expect("playpen"),
+        "refusal.kind.unknown",
+    );
+    let host = host_for(&fx);
+
+    let mut channel = LogChannel {
+        provoke: Box::new(|_| panic!("probe must not run when no query is presented")),
+        show: Box::new(|_| panic!("log show must not run when no query is presented")),
+        deadline: Duration::from_millis(10),
+        poll_every: Duration::from_millis(5),
+    };
+
+    let mut out = Vec::new();
+    explain_with(
+        &Args::for_run(&refused_id, false),
+        &host,
+        &mut out,
+        &mut channel,
+    )
+    .expect("a refused run has no query to probe for");
+    let human = String::from_utf8(out).expect("utf-8");
+    assert!(human.contains("refusal.kind.unknown"), "{human}");
+
+    let mut out = Vec::new();
+    explain_with(&Args::for_list(false), &host, &mut out, &mut channel)
+        .expect("listing runs presents no query");
+    let listed = String::from_utf8(out).expect("utf-8");
+    assert!(listed.contains(&refused_id), "{listed}");
+}
