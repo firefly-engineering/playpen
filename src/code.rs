@@ -99,6 +99,10 @@ registry! {
     // [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
     BugStatusNoChild => "bug.status.no-child",
     BugStatusUnreadable => "bug.status.unreadable",
+    // Interim fault (#167, until #162 reads denials from a live recording): on a macOS whose
+    // persisted log drops Sandbox denials, `explain --run` cannot tell "no denials" apart from a
+    // silent log, and ADR 0024 / ADR 0016 forbid the vacuous answer.
+    BugLogUnpersisted => "bug.log.unpersisted",
 }
 
 impl fmt::Display for Code {
@@ -136,7 +140,11 @@ mod tests {
     /// [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
     #[test]
     fn a_fault_is_never_a_refusal() {
-        for code in [Code::BugStatusNoChild, Code::BugStatusUnreadable] {
+        for code in [
+            Code::BugStatusNoChild,
+            Code::BugStatusUnreadable,
+            Code::BugLogUnpersisted,
+        ] {
             assert!(
                 code.as_str().starts_with("bug."),
                 "{code} is not in the fault prefix"

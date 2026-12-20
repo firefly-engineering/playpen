@@ -2157,6 +2157,7 @@ because §14.3's rule holds here too — a caller meeting a crash should be able
 |---|---|
 | `bug.status.no-child` † | playpen's wait for a child it forked — the agent, or the floor self-test's canary — failed with `ECHILD`: something reaped it behind playpen's back |
 | `bug.status.unreadable` † | that wait failed for any other reason, which means the call itself was wrong |
+| `bug.log.unpersisted` † | interim ([#167](https://github.com/firefly-engineering/playpen/issues/167), until [#162](https://github.com/firefly-engineering/playpen/issues/162)): macOS's unified log did not keep a provoked Sandbox denial, so `explain --run`'s `log show` query would answer emptily |
 
 **Deliberately absent:** `refusal.flag.*` was never minted, and `required` was dropped
 ([#27](https://github.com/firefly-engineering/playpen/issues/27)). There is no

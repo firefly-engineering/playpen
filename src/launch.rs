@@ -134,7 +134,8 @@ pub fn main(
         }) => {
             return match explain::explain(&args, &host, &mut std::io::stdout().lock()) {
                 Ok(()) => 0,
-                Err(refusal) => refuse(&refusal, None),
+                Err(explain::Error::Refusal(refusal)) => refuse(&refusal, None),
+                Err(explain::Error::Fault(fault)) => fault.abort_without_run(),
             };
         }
         Ok(Cli {
