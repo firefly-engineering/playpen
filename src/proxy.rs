@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1334,6 +1336,19 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
         }
         let value = header.value;
         let carries = std::str::from_utf8(value).is_ok_and(|value| value.contains(phantom));
+        // The literal match comes first, so `Basic <phantom>` is substituted as any header is.
+        if !carries
+            && name.eq_ignore_ascii_case("authorization")
+            && let Some((scheme, decoded)) = basic_carrying(value, phantom)
+        {
+            // No route: the whole header goes, since a credential with the phantom taken out of
+            // it authenticates nothing.
+            if let Some(ref secret) = secret {
+                let encoded = BASE64.encode(decoded.replace(phantom, secret.as_str()));
+                out.extend_from_slice(format!("{name}: {scheme} {encoded}\r\n").as_bytes());
+            }
+            continue;
+        }
         if carries {
             // A value is UTF-8 here, because that is what carrying the phantom required.
             let value = std::str::from_utf8(value).unwrap_or_default();
@@ -1359,6 +1374,20 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     Some(Decision::Forward(Rewritten { head: out, body }))
+}
+
+/// The scheme as sent and the decoded `user:password`, where `value` is a `Basic` credential
+/// ([RFC 7617]) whose decoded text holds the phantom. `None` for anything else, which is then
+/// forwarded as it came.
+///
+/// [RFC 7617]: https://www.rfc-editor.org/rfc/rfc7617.html
+fn basic_carrying<'v>(value: &'v [u8], phantom: &str) -> Option<(&'v str, String)> {
+    let (scheme, credential) = std::str::from_utf8(value).ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(BASE64.decode(credential.trim()).ok()?).ok()?;
+    decoded.contains(phantom).then_some((scheme, decoded))
 }
 
 /// The one denial the broker makes ([spec §6.4]): `403`, the destination in `X-Playpen-Denied`,
@@ -1486,12 +1515,23 @@ mod tests {
         }
     }
 
-    /// A TLS destination on loopback with a certificate for `localhost`, which records the first
-    /// request head it is sent. Returns its address, its own root, and where the head will land.
+    /// A TLS destination on loopback with a certificate for `localhost`, which records every
+    /// request head it is sent, one per connection. Returns its address, its own root, and where
+    /// the heads will land.
+    ///
+    /// A `challenging` destination answers a request with no `Authorization` header `401` and
+    /// `WWW-Authenticate: Basic`, as a forge does an anonymous git client; every other request is
+    /// answered `200`.
     ///
     /// `localhost` rather than a made-up name, because the proxy connects to the authority the
     /// `CONNECT` named and nothing here can make a name resolve.
-    fn destination() -> (SocketAddr, CertificateDer<'static>, Arc<Mutex<Vec<u8>>>) {
+    fn destination(
+        challenging: bool,
+    ) -> (
+        SocketAddr,
+        CertificateDer<'static>,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+    ) {
         let root_key = rcgen::KeyPair::generate().expect("a root key");
         let mut root_params = rcgen::CertificateParams::new(Vec::new()).expect("root params");
         root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
@@ -1519,16 +1559,29 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&seen);
+        let config = Arc::new(config);
         std::thread::spawn(move || {
-            let (socket, _) = listener.accept().expect("accepted");
-            let session = rustls::ServerConnection::new(Arc::new(config)).expect("a session");
-            let mut tls = rustls::StreamOwned::new(session, socket);
-            if let Some(head) = read_head(&mut tls) {
-                *recording.lock().expect("the recording") = head;
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { return };
+                let session =
+                    rustls::ServerConnection::new(Arc::clone(&config)).expect("a session");
+                let mut tls = rustls::StreamOwned::new(session, socket);
+                let Some(head) = read_head(&mut tls) else {
+                    continue;
+                };
+                let anonymous = !String::from_utf8_lossy(&head)
+                    .to_ascii_lowercase()
+                    .contains("\r\nauthorization:");
+                recording.lock().expect("the recording").push(head);
+                let answer: &[u8] = if challenging && anonymous {
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = tls.write_all(answer);
+                let _ = tls.flush();
             }
-            let _ = tls
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-            let _ = tls.flush();
         });
         (addr, root.der().clone(), seen)
     }
@@ -1939,7 +1992,7 @@ mod tests {
     ///
     /// The agent's own client trusts the session CA, as `SSL_CERT_FILE` tells it to.
     fn exchanged(route: Route, phantom: Phantom, request: &str) -> (String, String) {
-        let (destination, destination_root, seen) = destination();
+        let (destination, destination_root, seen) = destination(false);
         let mut roots = rustls::RootCertStore::empty();
         roots.add(destination_root).expect("the destination's root");
         let session = ca().expect("a session CA");
@@ -1977,7 +2030,12 @@ mod tests {
         let mut answer = Vec::new();
         let _ = tls.read_to_end(&mut answer);
         serving.stop();
-        let head = seen.lock().expect("the recording").clone();
+        let head = seen
+            .lock()
+            .expect("the recording")
+            .first()
+            .cloned()
+            .unwrap_or_default();
         (
             String::from_utf8_lossy(&answer).into_owned(),
             String::from_utf8(head).expect("utf-8"),
@@ -2065,7 +2123,10 @@ mod tests {
             include_str!("../endpoints/github-git-read-only.json")
         );
         let policy = crate::policy::Policy::parse(&text, Path::new("policy.json")).expect("parsed");
-        // Through the proxy, each request on a connection of its own, as git makes them.
+        // Through the proxy, each request on a connection of its own. The phantom is the raw
+        // credential, which git sends only when a credential helper answers with `authtype=Basic`
+        // and `credential=<value>` (git 2.46 and later); its usual form, `base64(user:phantom)`,
+        // is the next tests' subject.
         let through = |request: &str| {
             let phantom = Phantom::random().expect("a phantom");
             exchanged(
@@ -2253,6 +2314,169 @@ mod tests {
             "{rewritten}"
         );
         assert!(!rewritten.contains("the-real-secret"), "{rewritten}");
+    }
+
+    /// Whether `head` carries `phantom` either literally or inside any token that decodes as
+    /// base64 to text holding it: the two ways a header could hand it upstream.
+    fn leaks(head: &str, phantom: &str) -> bool {
+        head.contains(phantom)
+            || head.split_ascii_whitespace().any(|token| {
+                BASE64
+                    .decode(token)
+                    .is_ok_and(|decoded| String::from_utf8_lossy(&decoded).contains(phantom))
+            })
+    }
+
+    /// The phantom inside a `Basic` credential ([RFC 7617]) is found by decoding it: with a route,
+    /// it is replaced and the credential re-encoded, the scheme and the user kept as sent.
+    ///
+    /// [RFC 7617]: https://www.rfc-editor.org/rfc/rfc7617.html
+    #[test]
+    fn the_phantom_inside_a_basic_credential_is_replaced_and_re_encoded() {
+        let broker = brokering(vec![unrestricted("/", "the-real-secret")]);
+        let phantom = broker.phantom.as_str().to_owned();
+        let sent = BASE64.encode(format!("x-access-token:{phantom}"));
+        let expected = BASE64.encode("x-access-token:the-real-secret");
+        // The scheme is compared without regard to case, and kept as it came.
+        for scheme in ["Basic", "basic"] {
+            let head = format!(
+                "GET /org/repo.git/info/refs HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: {scheme} {sent}\r\n\r\n"
+            );
+            let rewritten = forwarded(&head, "localhost", &broker);
+            assert!(
+                rewritten.contains(&format!("Authorization: {scheme} {expected}\r\n")),
+                "{rewritten}"
+            );
+            assert!(!leaks(&rewritten, &phantom), "{rewritten}");
+        }
+    }
+
+    /// With no route to authenticate it, a `Basic` credential carrying the phantom is dropped
+    /// whole: forwarding it would hand the provider the phantom, encoded.
+    #[test]
+    fn a_basic_credential_no_route_authenticates_is_dropped() {
+        let broker = brokering(vec![unrestricted("/v1/", "the-real-secret")]);
+        let phantom = broker.phantom.as_str().to_owned();
+        let head = format!(
+            "GET /other HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {}\r\n\
+             Accept: */*\r\n\r\n",
+            BASE64.encode(format!("x-access-token:{phantom}"))
+        );
+        let rewritten = forwarded(&head, "localhost", &broker);
+        assert!(
+            !rewritten.to_ascii_lowercase().contains("authorization"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("Accept: */*\r\n"), "{rewritten}");
+        assert!(!leaks(&rewritten, &phantom), "{rewritten}");
+    }
+
+    /// A `Basic` credential that is not base64, or decodes to something without the phantom, is
+    /// not the broker's to touch; the raw `Basic <phantom>` form still has the secret substituted.
+    #[test]
+    fn a_basic_credential_without_the_phantom_is_forwarded_as_it_came() {
+        let broker = brokering(vec![unrestricted("/", "the-real-secret")]);
+        let phantom = broker.phantom.as_str().to_owned();
+        let own = BASE64.encode("someone:their-own-password");
+        for credential in ["not*base64!", own.as_str()] {
+            let head = format!(
+                "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {credential}\r\n\r\n"
+            );
+            let rewritten = forwarded(&head, "localhost", &broker);
+            assert!(
+                rewritten.contains(&format!("Authorization: Basic {credential}\r\n")),
+                "{rewritten}"
+            );
+        }
+        let head =
+            format!("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {phantom}\r\n\r\n");
+        let rewritten = forwarded(&head, "localhost", &broker);
+        assert!(
+            rewritten.contains("Authorization: Basic the-real-secret\r\n"),
+            "{rewritten}"
+        );
+        assert!(!leaks(&rewritten, &phantom), "{rewritten}");
+    }
+
+    /// A real `git ls-remote` over HTTPS, through a running broker, with the phantom as the
+    /// password its credential helper answers: git sends it the standard way,
+    /// `Basic base64(user:phantom)`, and the destination sees the route's secret in its place.
+    #[test]
+    fn git_reaches_the_destination_with_the_secret_in_its_basic_credential() {
+        let (destination, destination_root, seen) = destination(true);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(destination_root).expect("the destination's root");
+        let session = ca().expect("a session CA");
+        let ca_pem = session.pem.clone();
+        let phantom = Phantom::random().expect("a phantom");
+        let broker = Arc::new(
+            Broker::trusting(
+                session,
+                phantom.clone(),
+                vec![unrestricted("/", "the-real-secret")],
+                roots,
+            )
+            .expect("a broker"),
+        );
+        let bound = bind().expect("bound");
+        let proxy = bound.addr();
+        let mut serving = bound.serve(broker, 0);
+
+        let home = tempfile::tempdir().expect("a home");
+        let ca_file = home.path().join("session-ca.pem");
+        std::fs::write(&ca_file, ca_pem).expect("the session CA");
+        // git's configuration, all of it through its environment, and none of the host's.
+        let config = [
+            ("http.proxy", format!("http://{proxy}")),
+            ("http.sslCAInfo", ca_file.display().to_string()),
+            (
+                "credential.helper",
+                format!(
+                    "!f() {{ echo username=x-access-token; echo password={}; }}; f",
+                    phantom.as_str()
+                ),
+            ),
+        ];
+        let mut git = std::process::Command::new("git");
+        git.args([
+            "ls-remote",
+            &format!("https://localhost:{}/org/repo.git", destination.port()),
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (key, value)) in config.iter().enumerate() {
+            git.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        // The destination is no git server, so git fails after it sends: the head is the point.
+        let output = git.output().expect("git ran");
+        serving.stop();
+
+        let heads: Vec<String> = seen
+            .lock()
+            .expect("the recording")
+            .iter()
+            .map(|head| String::from_utf8_lossy(head).into_owned())
+            .collect();
+        let expected = format!(
+            "Authorization: Basic {}\r\n",
+            BASE64.encode("x-access-token:the-real-secret")
+        );
+        assert!(
+            heads.iter().any(|head| head.contains(&expected)),
+            "no request reached the destination with the secret: {heads:?}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !heads.iter().any(|head| leaks(head, phantom.as_str())),
+            "the phantom reached the destination: {heads:?}"
+        );
     }
 
     /// `N-endpoint` ([spec §17.2]): a request a route's rule sets do not allow is **denied**, and

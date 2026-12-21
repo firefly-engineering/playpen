@@ -43,6 +43,11 @@ pem = "4"
 # A real incremental HTTP/1.1 parser. The proxy reads a request head to find the header the phantom
 # came in; a pattern over bytes would be a parser with corner cases instead of a parser.
 httparse = "1"
+# A `Basic` credential carries the phantom base64-encoded ([RFC 7617]), so the proxy decodes it to
+# find it. Already in the tree through other dependencies, so this costs no crate.
+#
+# [RFC 7617]: https://www.rfc-editor.org/rfc/rfc7617.html
+base64 = "0.22"
 # The session phantom is random bytes and nothing more, so the smallest thing that gives them.
 getrandom = "0.3"
 
