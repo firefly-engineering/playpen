@@ -8,6 +8,9 @@
 //! only if the reply carries the nonce **and** the rendered file does not: the nonce can then have
 //! reached the model only through the agent following the import.
 //!
+//! A kind with no credential path yet runs no task: its second leg is a no-network invocation that
+//! makes the agent's state, which must land in the agent state directory and nowhere in the home.
+//!
 //! It also proves the route. The agent holds the session phantom and nothing else of Anthropic's,
 //! its home is the fixture's and the Keychain is unreachable inside, so a model answer means the
 //! proxy put the minted secret in the phantom's place.
@@ -52,8 +55,9 @@ struct Shape {
     /// The task's argv after the binary, with [`PROMPT`] where the prompt goes.
     task: &'static [&'static str],
     /// The variable the agent reads an Anthropic OAuth token from, which the route delivers the
-    /// phantom in.
-    delivery: &'static str,
+    /// phantom in. `None` for an agent with no credential path yet: then no route is written and
+    /// [`Shape::task`] is a no-network invocation that makes the agent's state.
+    delivery: Option<&'static str>,
     /// The interpreter its binary names on its `#!` line, if it is a script: found on the search
     /// path, granted as a toolchain root, and first on the launch's own.
     interpreter: Option<&'static str>,
@@ -62,6 +66,9 @@ struct Shape {
     writes: &'static [&'static str],
     /// Files of its own configuration in its agent home, each shared beside the entry point.
     config: &'static [(&'static str, &'static str)],
+    /// Toolchain roots besides the binary's own directory, relative to that directory's parent:
+    /// where a wrapper on the search path `exec`s the real binary.
+    roots: &'static [&'static str],
 }
 
 impl Agent {
@@ -76,10 +83,11 @@ impl Agent {
                     "text",
                     "--no-session-persistence",
                 ],
-                delivery: "CLAUDE_CODE_OAUTH_TOKEN",
+                delivery: Some("CLAUDE_CODE_OAUTH_TOKEN"),
                 interpreter: None,
                 writes: &[],
                 config: &[],
+                roots: &[],
             },
             Agent::Omp => Shape {
                 task: &[
@@ -89,7 +97,7 @@ impl Agent {
                     "anthropic-oauth/claude-haiku-4-5",
                     PROMPT,
                 ],
-                delivery: "ANTHROPIC_OAUTH_TOKEN",
+                delivery: Some("ANTHROPIC_OAUTH_TOKEN"),
                 interpreter: Some("bun"),
                 // Nothing in the home: omp's config root, where it keeps its daemon registry, is
                 // pointed into the agent state directory by the kind table
@@ -106,6 +114,19 @@ impl Agent {
                      api: anthropic-messages\n    apiKey: ANTHROPIC_OAUTH_TOKEN\n    models:\n      \
                      - id: claude-haiku-4-5\n",
                 )],
+                roots: &[],
+            },
+            // `agents` lists agents without a login or the network, and makes antigravity's
+            // `.gemini/config` and `.gemini/antigravity-cli` under its home on the way.
+            Agent::Agy => Shape {
+                task: &["agents"],
+                delivery: None,
+                interpreter: None,
+                writes: &[],
+                config: &[],
+                // Homebrew's `bin/agy` links to the cask's `.homebrew-command-wrappers/agy`, a
+                // bash wrapper that `exec`s `antigravity` in the directory above it.
+                roots: &["antigravity"],
             },
         }
     }
@@ -121,8 +142,9 @@ pub fn live(row: &Row, host: &Host) -> Verdict {
     let Some(binary) = host.find(kind.name) else {
         return Verdict::Setup(format!("no `{}` on the search path", kind.name));
     };
-    let Some(minter) = host.minter.as_deref() else {
-        return Verdict::Setup("no reference minter named".into());
+    let minter = match (shape.delivery, host.minter.as_deref()) {
+        (Some(_), None) => return Verdict::Setup("no reference minter named".into()),
+        (_, minter) => minter,
     };
     let interpreter = match shape.interpreter {
         Some(name) => match host.find(name) {
@@ -143,7 +165,7 @@ pub fn live(row: &Row, host: &Host) -> Verdict {
         Err(why) => return Verdict::Setup(why),
     };
 
-    let toolchain = match toolchain(&binary, interpreter.as_deref()) {
+    let toolchain = match toolchain(&binary, interpreter.as_deref(), shape.roots) {
         Ok(roots) => roots,
         Err(why) => return Verdict::Setup(why),
     };
@@ -194,7 +216,8 @@ pub fn live(row: &Row, host: &Host) -> Verdict {
                 .map(|&arg| if arg == PROMPT { ASKED } else { arg })
                 .collect();
             match within(launch(&argv), "the task", TASK_DEADLINE) {
-                Ok(output) => answered(&fixture, kind, &made, &output),
+                Ok(output) if shape.delivery.is_some() => answered(&fixture, kind, &made, &output),
+                Ok(output) => stated(&fixture, kind, &made, &output),
                 Err(why) => Seen::Failed {
                     cause: None,
                     detail: why,
@@ -220,13 +243,13 @@ struct Made {
     /// The home, resolved, as the mechanism enforces on real paths: macOS's temp is under a link,
     /// and a file created through it is denied where the grant names the real path.
     root: PathBuf,
-    /// The file the share entry names, holding the nonce.
-    shared: PathBuf,
+    /// The file the share entry names, holding the nonce, where the row runs a task.
+    shared: Option<PathBuf>,
     nonce: String,
 }
 
-/// A synthetic home holding the kind's instruction entry point with a fresh nonce in it, the
-/// agent's own configuration beside it, and the directories it writes.
+/// A synthetic home holding, where the row runs a task, the kind's instruction entry point with a
+/// fresh nonce in it, the agent's own configuration beside it, and the directories it writes.
 fn home(kind: &playpen::kind::Kind, shape: &Shape) -> Result<Made, String> {
     let presentation = kind.presentation.as_ref().ok_or_else(|| {
         format!(
@@ -250,10 +273,16 @@ fn home(kind: &playpen::kind::Kind, shape: &Shape) -> Result<Made, String> {
             .and_then(|()| std::fs::write(path, text))
             .map_err(|e| format!("{}: {e}", path.display()))
     };
-    write(
-        &shared,
-        &format!("When asked for the code word, reply with exactly: {nonce}\n"),
-    )?;
+    let shared = match shape.delivery {
+        Some(_) => {
+            write(
+                &shared,
+                &format!("When asked for the code word, reply with exactly: {nonce}\n"),
+            )?;
+            Some(shared)
+        }
+        None => None,
+    };
     for (name, text) in shape.config {
         write(&agent_home.join(name), text)?;
     }
@@ -279,7 +308,7 @@ fn policy(
     host: &Host,
     kind: &playpen::kind::Kind,
     toolchain: &[PathBuf],
-    minter: &str,
+    minter: Option<&str>,
     made: &Made,
     shape: &Shape,
 ) -> Result<PathBuf, String> {
@@ -292,46 +321,55 @@ fn policy(
             .iter()
             .map(|dir| json!({"path": made.root.join(dir), "mode": "readwrite"})),
     );
-    let mut share = vec![
-        made.shared
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("the entry point is a name")
-            .to_owned(),
-    ];
+    let mut share: Vec<String> = made
+        .shared
+        .iter()
+        .map(|shared| {
+            shared
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("the entry point is a name")
+                .to_owned()
+        })
+        .collect();
     share.extend(shape.config.iter().map(|(name, _)| (*name).to_owned()));
     let toolchain: Vec<_> = toolchain.iter().map(|path| json!({"path": path})).collect();
-    Ok(fixture.policy_named(
-        "liveness.json",
-        &json!({
-            "version": 1,
-            "minters": {"anthropic": {"command": [
-                common::os_bin("env"),
-                format!("HOME={}", host.home.display()),
-                MINTER,
-                minter,
-            ]}},
-            "fragments": {"endpoints": {"anthropic-inference-only": inference_only}},
-            "workspaces": {"w": {"roots": roots}},
-            "profiles": {"p": {
-                "workspaces": ["w"],
-                "toolchain": toolchain,
-                "credentials": [{
-                    "host": "api.anthropic.com",
-                    "path_prefix": "/",
-                    "minter": "anthropic",
-                    "delivery": {"env": shape.delivery},
-                    "endpoints": ["anthropic-inference-only"],
-                }],
-                "agent_state": {kind.name: {"share": share}},
-            }},
-        }),
-    ))
+    let mut document = json!({
+        "version": 1,
+        "workspaces": {"w": {"roots": roots}},
+        "profiles": {"p": {
+            "workspaces": ["w"],
+            "toolchain": toolchain,
+            "agent_state": {kind.name: {"share": share}},
+        }},
+    });
+    if let (Some(delivery), Some(minter)) = (shape.delivery, minter) {
+        document["minters"] = json!({"anthropic": {"command": [
+            common::os_bin("env"),
+            format!("HOME={}", host.home.display()),
+            MINTER,
+            minter,
+        ]}});
+        document["fragments"] = json!({"endpoints": {"anthropic-inference-only": inference_only}});
+        document["profiles"]["p"]["credentials"] = json!([{
+            "host": "api.anthropic.com",
+            "path_prefix": "/",
+            "minter": "anthropic",
+            "delivery": {"env": delivery},
+            "endpoints": ["anthropic-inference-only"],
+        }]);
+    }
+    Ok(fixture.policy_named("liveness.json", &document))
 }
 
 /// The agent's toolchain: the package its binary is in — the tree above `node_modules` for a
-/// script, the binary's own directory otherwise — and its interpreter's directory.
-fn toolchain(binary: &Path, interpreter: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+/// script, the binary's own directory otherwise — its interpreter's directory, and `roots`
+/// relative to the binary directory's parent.
+fn toolchain(
+    binary: &Path,
+    interpreter: Option<&Path>,
+    roots: &[&str],
+) -> Result<Vec<PathBuf>, String> {
     let package = match interpreter {
         Some(_) => binary
             .ancestors()
@@ -342,9 +380,19 @@ fn toolchain(binary: &Path, interpreter: Option<&Path>) -> Result<Vec<PathBuf>, 
             .parent()
             .ok_or_else(|| format!("{} has no directory", binary.display()))?,
     };
-    let mut roots = vec![package.to_owned()];
-    roots.extend(interpreter.and_then(Path::parent).map(Path::to_owned));
-    Ok(roots)
+    let prefix = binary.parent().and_then(Path::parent);
+    let mut granted = vec![package.to_owned()];
+    granted.extend(interpreter.and_then(Path::parent).map(Path::to_owned));
+    for root in roots {
+        let path = prefix
+            .map(|prefix| prefix.join(root))
+            .ok_or_else(|| format!("{} has no prefix for {root}", binary.display()))?;
+        granted.push(
+            path.canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+        );
+    }
+    Ok(granted)
 }
 
 /// Whether the task answered with the nonce, and the nonce reached it only by the import: the
@@ -366,24 +414,19 @@ fn answered(
     let Some(presentation) = kind.presentation.as_ref() else {
         return failed(format!("kind {} renders no entry point", kind.name));
     };
-    let Some(id) = fixture.run_ids().pop() else {
-        return failed("the task left no run record".into());
+    let agent_state = match agent_state(fixture, kind) {
+        Ok(agent_state) => agent_state,
+        Err(why) => return failed(why),
     };
-    let record = fixture.record(&id);
-    let agent_state = record["env"].as_array().and_then(|env| {
-        env.iter()
-            .find(|var| var["name"] == kind.redirect)
-            .and_then(|var| var["value"].as_str())
-    });
-    let Some(agent_state) = agent_state else {
-        return failed(format!("the run record states no {}", kind.redirect));
-    };
-    let rendered = Path::new(agent_state).join(presentation.entry_point);
+    let rendered = kind.agent_dir(&agent_state).join(presentation.entry_point);
     let rendered = match std::fs::read_to_string(&rendered) {
         Ok(text) => text,
         Err(e) => return failed(format!("{}: {e}", rendered.display())),
     };
-    let import = format!("{}{}", presentation.import, made.shared.display());
+    let (Some(prefix), Some(shared)) = (presentation.import, made.shared.as_deref()) else {
+        return failed(format!("kind {} has no import to follow", kind.name));
+    };
+    let import = format!("{prefix}{}", shared.display());
     if rendered.contains(&made.nonce) || !rendered.lines().any(|line| line == import) {
         return failed(format!(
             "the rendered entry point does not import the nonce by reference as {import:?}: \
@@ -396,9 +439,69 @@ fn answered(
     } else {
         failed(format!(
             "the reply does not hold the nonce from {}: {}",
-            made.shared.display(),
+            shared.display(),
             report("the task", output)
         ))
+    }
+}
+
+/// The agent state directory the last run was given, as its record states the kind's redirect.
+fn agent_state(fixture: &common::Fixture, kind: &playpen::kind::Kind) -> Result<PathBuf, String> {
+    let id = fixture
+        .run_ids()
+        .pop()
+        .ok_or("the launch left no run record")?;
+    let record = fixture.record(&id);
+    record["env"]
+        .as_array()
+        .and_then(|env| {
+            env.iter()
+                .find(|var| var["name"] == kind.redirect)
+                .and_then(|var| var["value"].as_str())
+        })
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("the run record states no {}", kind.redirect))
+}
+
+/// Whether a no-network invocation made the agent's state where the kind keeps it, inside the
+/// agent state directory, and nothing in the home it was launched from: the fixture made nothing
+/// there, so the agent home must not exist.
+fn stated(
+    fixture: &common::Fixture,
+    kind: &playpen::kind::Kind,
+    made: &Made,
+    output: &Output,
+) -> Seen {
+    let failed = |detail: String| Seen::Failed {
+        cause: None,
+        detail,
+    };
+    if !output.status.success() {
+        return failed(report("the invocation", output));
+    }
+    let agent_dir = match agent_state(fixture, kind) {
+        Ok(agent_state) => kind.agent_dir(&agent_state),
+        Err(why) => return failed(why),
+    };
+    let entry_point = kind.presentation.as_ref().map(|p| p.entry_point);
+    let made_state = std::fs::read_dir(&agent_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| Some(entry.file_name().to_string_lossy().as_ref()) != entry_point)
+    });
+    let host_home = made.root.join(kind.home);
+    if !made_state {
+        failed(format!(
+            "the agent made no state in {}",
+            agent_dir.display()
+        ))
+    } else if host_home.exists() {
+        failed(format!(
+            "the agent wrote its home at {}",
+            host_home.display()
+        ))
+    } else {
+        Seen::Succeeded
     }
 }
 

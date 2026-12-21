@@ -281,10 +281,10 @@ impl Layout {
         Ok(grants)
     }
 
-    /// Make each share entry visible inside `agent_state`, by reference: a symlink named for the
+    /// Make each share entry visible inside `agent_dir` ([`Kind::agent_dir`]), by reference: a symlink named for the
     /// entry, pointing at the real path, which [`Layout::shares`] has granted read-only. Rewritten
     /// on every launch, so a policy edit shows up at the next one.
-    fn link_shares(&self, agent_state: &Path) -> Result<(), Refusal> {
+    fn link_shares(&self, agent_dir: &Path) -> Result<(), Refusal> {
         for share in self.shared() {
             // Sourceless entries have already refused in `shares`, which runs at step 6; the entry
             // point is the adapter's, composed by reference rather than linked, and the rendered
@@ -293,7 +293,7 @@ impl Layout {
             if share.is_entry_point {
                 continue;
             }
-            let at = agent_state.join(share.entry);
+            let at = agent_dir.join(share.entry);
             let io = |detail: String| {
                 Refusal::new(
                     Code::StateIo,
@@ -493,9 +493,12 @@ impl Layout {
         // memory, which outlive the run that wrote them ([spec §5.6]).
         //
         // [spec §5.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#56-agent-state-directory
-        if let Some(agent_state) = self.agent_state() {
-            create(&agent_state, "the agent state directory")?;
-            self.link_shares(&agent_state)?;
+        if let (Some(kind), Some(agent_state)) = (self.kind, self.agent_state()) {
+            // Under the agent state directory where the kind moves `HOME`, and that directory
+            // itself otherwise: made with its parents, so either way both exist.
+            let agent_dir = kind.agent_dir(&agent_state);
+            create(&agent_dir, "the agent state directory")?;
+            self.link_shares(&agent_dir)?;
         }
         if self
             .areas

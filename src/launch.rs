@@ -597,8 +597,9 @@ fn run(
             format!("profile {profile:?} is not in the policy"),
         )
     })?;
-    // Step 5.
+    // Step 5, then the one reserved name that only a launch, knowing the kind, can judge.
     coherence::check(loaded)?;
+    coherence::home_is_not_authored(loaded, profile, selected, kind)?;
     // Step 6: everything decidable from this host as it is now. The capability set resolves every
     // root, link and exclusion, refusing any that is missing.
     let roots = resolve::roots(&loaded.policy, selected)?;

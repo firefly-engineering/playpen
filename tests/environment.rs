@@ -261,3 +261,41 @@ fn check_refuses_a_reserved_or_forbidden_name() {
         );
     }
 }
+
+/// `HOME` is reserved only in a run of a kind that redirects through it ([ADR 0031]): a profile
+/// that sets or allow-lists it passes `check` and launches as `claude`, and is refused at launch
+/// as `agy`, naming the name and the kind.
+///
+/// [ADR 0031]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0031-a-kind-with-no-private-redirect-moves-home.md
+#[test]
+fn home_is_reserved_only_in_a_run_of_a_kind_that_moves_it() {
+    let fx = Fixture::new();
+    for env in [json!({"set": {"HOME": "/tmp"}}), json!({"allow": ["HOME"]})] {
+        let policy = with_env(&fx, env.clone());
+        let check = fx
+            .playpen(&[
+                "check",
+                "--no-filesystem",
+                "--policy",
+                policy.to_str().unwrap(),
+            ])
+            .output()
+            .expect("playpen check");
+        assert!(check.status.success(), "{env}: {check:?}");
+        let claude = fx
+            .run_under(&policy, &[&os_bin("true")])
+            .output()
+            .expect("playpen");
+        assert!(claude.status.success(), "{env}: {claude:?}");
+        let mut agy = fx.playpen(&["run", "--profile", "p", "--agent", "agy", "--policy"]);
+        agy.arg(&policy).arg("--").arg(os_bin("true"));
+        let output = agy.output().expect("playpen");
+        let run = assert_refused(&output, "refusal.env.reserved");
+        let message = fx.record(&run)["refusal"]["message"]
+            .as_str()
+            .expect("a message")
+            .to_owned();
+        assert!(message.contains("\"HOME\""), "{message}");
+        assert!(message.contains("kind:agy"), "{message}");
+    }
+}

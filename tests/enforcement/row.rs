@@ -212,6 +212,7 @@ fn executable(path: &Path) -> bool {
 pub enum Agent {
     Claude,
     Omp,
+    Agy,
 }
 
 impl Agent {
@@ -220,6 +221,7 @@ impl Agent {
         let name = match self {
             Agent::Claude => "claude",
             Agent::Omp => "omp",
+            Agent::Agy => "agy",
         };
         playpen::kind::get(name).expect("every liveness agent is a kind in the table")
     }
@@ -236,6 +238,7 @@ impl Precondition {
             Precondition::OffHostedCi => "skip.suite.liveness-not-on-ci",
             Precondition::Agent(Agent::Claude) => "skip.host.no-claude",
             Precondition::Agent(Agent::Omp) => "skip.host.no-omp",
+            Precondition::Agent(Agent::Agy) => "skip.host.no-agy",
             Precondition::AnthropicMinter => "skip.host.no-anthropic-minter",
         }
     }

@@ -87,8 +87,9 @@ pub const SET_ENTRIES: &[&str] = &[
 /// [spec §9.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#91-layers
 pub const FORBIDDEN: &[&str] = &["SSH_AUTH_SOCK"];
 
-/// Every name playpen itself writes in some run, with which entry writes it: the set entries, and
-/// every kind's state-dir redirect, suppression, scratch, proxy and config-root entries ([spec Appendix B], B7). A route's
+/// Every name playpen itself writes in some run, and reserves in every run, with which entry writes
+/// it: the set entries, and every kind's state-dir redirect other than `HOME`, suppression,
+/// scratch, proxy and config-root entries ([spec Appendix B], B7). A route's
 /// delivery name is reserved too ([`deliveries`]), but the policy authors that one.
 ///
 /// [spec Appendix B]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#appendix-b--reconciliations-made-in-assembly
@@ -98,10 +99,14 @@ pub fn written_by_playpen() -> Vec<(&'static str, String)> {
         .map(|&name| (name, "playpen's set entry".to_string()))
         .collect();
     for kind in crate::kind::KINDS {
-        names.push((
-            kind.redirect,
-            format!("kind:{}'s state-dir redirect", kind.name),
-        ));
+        // `HOME` is reserved only in a run of the kind, which a launch judges
+        // ([`crate::policy::coherence::home_is_not_authored`]).
+        if kind.redirect != crate::kind::HOME {
+            names.push((
+                kind.redirect,
+                format!("kind:{}'s state-dir redirect", kind.name),
+            ));
+        }
         for &(name, _) in kind.suppression {
             names.push((name, format!("kind:{}'s suppression entry", kind.name)));
         }

@@ -8,7 +8,8 @@ use crate::row::{
 };
 
 /// Off hosted CI first, so a hosted runner skips every row by the suite's own name before it
-/// probes anything of the host's; then the agent, then the operator's choice of minter.
+/// probes anything of the host's; then the agent, then the operator's choice of minter, for an
+/// agent whose task mints one.
 const fn live(agent: Agent) -> Platform {
     Platform {
         scope: Scope::Both,
@@ -23,6 +24,9 @@ const fn live(agent: Agent) -> Platform {
                 Precondition::Agent(Agent::Omp),
                 Precondition::AnthropicMinter,
             ],
+            // No credential path yet, so no task and no minter: the trivial leg alone
+            // ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
+            Agent::Agy => &[Precondition::OffHostedCi, Precondition::Agent(Agent::Agy)],
         },
     }
 }
@@ -45,5 +49,14 @@ pub const ROWS: &[Row] = &[
         action: Action::Live(Agent::Omp),
         expected: Expected::Succeeds,
         from: &[Decision::Adr(16), Decision::Issue(107)],
+    },
+    Row {
+        id: "L-agy",
+        class: Class::Positive,
+        platform: live(Agent::Agy),
+        fixture: Fixture::Agent,
+        action: Action::Live(Agent::Agy),
+        expected: Expected::Succeeds,
+        from: &[Decision::Adr(31), Decision::Issue(177)],
     },
 ];

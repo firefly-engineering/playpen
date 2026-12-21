@@ -600,9 +600,13 @@ fn resolve(args: &Args, host: &Host) -> Result<Resolved, Refusal> {
     let (trace, selected) = select::select(&loaded.policy, inputs);
     let name = selected?;
     coherence::check(&loaded)?;
+    let selected = &loaded.policy.profiles[&name];
+    // A shim names the kind, so `explain` refuses what its launch would.
+    if let Some(kind) = kind {
+        coherence::home_is_not_authored(&loaded, &name, selected, kind)?;
+    }
     // `explain` launches nothing, so it states the paths any run would be provisioned.
     let state = host.state.as_deref().ok_or_else(record::no_state)?;
-    let selected = &loaded.policy.profiles[&name];
     // Resolved as `run` resolves it. Before any run the directory may not exist, and the first run
     // creates it where it is named, so the path as named is the one that run would resolve.
     let state = state.canonicalize().unwrap_or_else(|_| state.to_owned());

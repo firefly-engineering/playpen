@@ -4,14 +4,23 @@
 //! [spec §12]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#12-the-kind-table
 //! [spec §11.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#112-kind
 
+use std::path::{Path, PathBuf};
+
 use crate::code::Code;
 use crate::refusal::Refusal;
+
+/// The redirect of a kind whose binary has no private one: the child's whole home moves to the
+/// agent state directory, as a measured last resort ([ADR 0031]).
+///
+/// [ADR 0031]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0031-a-kind-with-no-private-redirect-moves-home.md
+pub const HOME: &str = "HOME";
 
 /// One agent kind.
 #[derive(Debug)]
 pub struct Kind {
     pub name: &'static str,
-    /// The private variable that points the agent at its state directory.
+    /// The private variable that points the agent at its state directory, or [`HOME`] where the
+    /// binary has none.
     pub redirect: &'static str,
     /// Entries set so a guest's own sandbox stands down; set only, never stripped.
     pub suppression: &'static [(&'static str, &'static str)],
@@ -59,12 +68,22 @@ pub struct Presentation {
     pub entry_point: &'static str,
     /// What this kind reads as "also read this file", as the prefix an absolute path follows. A
     /// share entry naming the entry point is composed by reference through it ([spec §5.6]).
-    /// Every kind in the table has one: a kind without one would need a refusal for sharing its
-    /// entry point, which was retired while no kind could produce it
-    /// ([#158](https://github.com/firefly-engineering/playpen/issues/158)).
+    /// `None` where the kind has no import mechanism that reaches an absolute path, and then a
+    /// share entry naming the entry point is `refusal.state.collision`.
     ///
     /// [spec §5.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#56-agent-state-directory
-    pub import: &'static str,
+    pub import: Option<&'static str>,
+}
+
+impl Presentation {
+    /// Whether a share entry named `entry` collides with this kind's instruction entry point in
+    /// the one way that cannot be resolved: the adapter owns that file, and a kind with no import
+    /// mechanism has no way to compose the shared one in by reference ([spec §5.6]).
+    ///
+    /// [spec §5.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#56-agent-state-directory
+    pub fn collides_with(&self, entry: &str) -> bool {
+        self.entry_point == entry && self.import.is_none()
+    }
 }
 
 /// Every kind this playpen knows.
@@ -82,7 +101,7 @@ pub const KINDS: &[Kind] = &[
         home: ".claude",
         presentation: Some(Presentation {
             entry_point: "CLAUDE.md",
-            import: "@",
+            import: Some("@"),
         }),
         config_root: None,
     },
@@ -107,7 +126,7 @@ pub const KINDS: &[Kind] = &[
         // ([#107](https://github.com/firefly-engineering/playpen/issues/107)).
         presentation: Some(Presentation {
             entry_point: "AGENTS.md",
-            import: "@",
+            import: Some("@"),
         }),
         // omp 18.8.2 keeps its daemon registry, logs and caches under its config root,
         // `path.join(os.homedir(), PI_CONFIG_DIR ?? ".omp")` (`pi-utils/src/dirs.ts`), whatever
@@ -116,9 +135,52 @@ pub const KINDS: &[Kind] = &[
         // The join is lexical, so a relative value reaches the state directory wherever it is.
         config_root: Some("PI_CONFIG_DIR"),
     },
+    Kind {
+        name: "agy",
+        // antigravity 1.6.0 has no private redirect: `ANTIGRAVITY_GEMINI_DIR`,
+        // `ANTIGRAVITY_APP_DATA_DIR`, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` and
+        // `ANTIGRAVITY_SIDECAR_APP_DATA_DIR` move nothing, and on a fresh `HOME` it makes
+        // `.gemini/config` and `.gemini/antigravity-cli` there
+        // ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
+        redirect: HOME,
+        // antigravity 1.6.0's `agents`, confined, starts no sandbox; its terminal sandbox is
+        // opt-in (`--sandbox`, or its own settings), per its help and changelog. A tool call
+        // confined waits for the credential.
+        suppression: &[],
+        // antigravity 1.6.0's `agents`, confined under `--trace-denials`, wrote nothing outside
+        // `HOME` and the run scratch.
+        scratch: &[],
+        // No route yet: the proxy entries wait for the credential.
+        proxy: &[],
+        // Confined, `agy agents` made its state under the moved `HOME`'s `.gemini` and reached
+        // nothing under the real one.
+        home: ".gemini",
+        // antigravity 1.6.0 reads `~/.gemini/AGENTS.md` and `~/.gemini/GEMINI.md` both as global
+        // rules, so the adapter takes `AGENTS.md` and an operator's `GEMINI.md` is linked beside
+        // it. Its `@[label](path)` include reaches only files under the rule's own directory:
+        // an absolute path, a `../` path and a symlink out are all left unexpanded, so it has no
+        // import a shared entry point could be composed through
+        // ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
+        presentation: Some(Presentation {
+            entry_point: "AGENTS.md",
+            import: None,
+        }),
+        config_root: None,
+    },
 ];
 
 impl Kind {
+    /// Where the agent keeps what it would keep in its agent home, inside `agent_state`: the
+    /// directory itself where the redirect is private, and the agent home's place under the moved
+    /// `HOME` where it is [`HOME`]. Share entries are linked, and the entry point rendered, there.
+    pub fn agent_dir(&self, agent_state: &Path) -> PathBuf {
+        if self.redirect == HOME {
+            agent_state.join(self.home)
+        } else {
+            agent_state.to_owned()
+        }
+    }
+
     /// The provenance of everything this kind authors ([spec §10.4]), which is the only bridge
     /// from a constructed entry back to the table that wrote it.
     ///
@@ -164,11 +226,42 @@ mod tests {
         let refusal = require("codex").expect_err("refused");
         assert_eq!(refusal.code, Code::KindUnknown);
         assert!(refusal.message().contains("\"codex\""), "{refusal}");
-        assert!(refusal.message().contains("claude, omp"), "{refusal}");
+        assert!(refusal.message().contains("claude, omp, agy"), "{refusal}");
     }
 
-    /// Every kind has a private state-dir redirect: a kind whose binary has none never gets an
-    /// `XDG_CONFIG_HOME` exception, so the table cannot hold one ([spec §12]).
+    /// The one unresolvable collision is the entry point of a kind that cannot import: anything
+    /// else a share list names is linked, and a kind that imports composes its own entry point by
+    /// reference.
+    #[test]
+    fn only_an_unimportable_entry_point_collides() {
+        let imports = Presentation {
+            entry_point: "CLAUDE.md",
+            import: Some("@"),
+        };
+        assert!(!imports.collides_with("CLAUDE.md"));
+        assert!(!imports.collides_with("settings.json"));
+        let cannot = Presentation {
+            entry_point: "CLAUDE.md",
+            import: None,
+        };
+        assert!(cannot.collides_with("CLAUDE.md"));
+        assert!(!cannot.collides_with("settings.json"));
+    }
+
+    /// A kind that moves `HOME` finds its agent home under the moved one; any other finds it in
+    /// the agent state directory itself.
+    #[test]
+    fn the_agent_dir_follows_the_redirect() {
+        let state = Path::new("/state/agents/p/k");
+        assert_eq!(require("claude").expect("known").agent_dir(state), state);
+        assert_eq!(
+            require("agy").expect("known").agent_dir(state),
+            state.join(".gemini")
+        );
+    }
+
+    /// Every kind has a state-dir redirect: a kind whose binary has no private one moves `HOME`,
+    /// and never gets an `XDG_CONFIG_HOME` exception, so the table cannot hold one ([spec §12]).
     ///
     /// [spec §12]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#12-the-kind-table
     #[test]

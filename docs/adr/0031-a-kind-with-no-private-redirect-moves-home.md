@@ -79,9 +79,10 @@ the real home is still denied at its real path. What changes is that one kind's 
   ([§9.1](../spec.md#91-layers)), and the kind is known only at launch. So a profile that sets or
   allow-lists `HOME` passes `playpen check`, runs under `claude` and `omp`, and is
   `refusal.env.reserved` at launch under a `HOME`-redirect kind.
-- **The login does not follow.** antigravity started on a fresh `HOME` is signed out. No real
-  login is put inside: the agent runs confined only once a phantom the broker substitutes can
-  carry its credential, and until then it has no kind.
+- **The login does not follow.** antigravity started on a fresh `HOME` is signed out. Its kind
+  does not wait for the credential: running it confined comes first, and the credential path is
+  settled separately
+  ([#177](https://github.com/firefly-engineering/playpen/issues/177#issuecomment-7915130442)).
 - **Cost: tools that find a granted root through `HOME` stop finding it.** A profile that brings
   `~/.cargo` as a root and relies on the default lookup must name it instead (`CARGO_HOME`). The
   root itself is still granted at its real path.
