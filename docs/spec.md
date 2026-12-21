@@ -439,8 +439,10 @@ escape with no secret crossing the boundary.
   ordinary `Response`, indistinguishable from an origin `403` by status alone
   ([#24](https://github.com/firefly-engineering/playpen/issues/24)).
 - **A genuine upstream failure** is `502`, and carries no code.
-- **A missing credential is never a `broker.*` code.** A request to a host with no route goes out
-  unauthenticated, and the provider's own `401` is the answer.
+- **A missing credential is never a `broker.*` code.** A request to a host with no route, or to
+  a path on a routed host that no route's prefix matches, goes out unauthenticated, and the
+  provider's own answer stands. Unauthenticated means with no credential header: the phantom is
+  removed as [§7.3](#73-session-phantom) states, never left as an empty credential.
 
 ---
 
@@ -534,6 +536,19 @@ so the request's shape is whatever the harness already sends. A request on a rou
 no phantom is forwarded unauthenticated. Serving a credential of one shape to a harness
 configured for another (an OAuth token to a harness that sends an API key) is **not specified**
 ([§20](#20-handed-off-questions)).
+
+**A phantom no route claims is removed, not blanked.** On a request whose path matches no route,
+a header that carries the phantom is handled as follows:
+
+- **`Authorization`** (name compared case-insensitively) is dropped whole. It holds one
+  credential, and a scheme left with none is not unauthenticated: GitHub answers
+  `Authorization: token ` with `401 Bad credentials`. This is HTTP's own meaning of the header
+  (RFC 9110), not knowledge of a provider.
+- **Any other header** has the phantom stripped. If nothing but whitespace is left, the header
+  is dropped; otherwise the rest is forwarded, so a `Cookie` keeps its other pairs.
+
+A header that does not carry the phantom is forwarded byte for byte, and the phantom never goes
+upstream.
 
 ### 7.4 Attachment
 

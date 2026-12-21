@@ -1286,8 +1286,11 @@ fn read_line(from: &mut impl Read) -> std::io::Result<Vec<u8>> {
 /// a header value is a place a credential is presented.
 ///
 /// A request whose host has a route but whose path matches no prefix goes out **unauthenticated**,
-/// and with the phantom still stripped: the provider's own `401` is the answer, and a destination
-/// playpen did not mean to authenticate should not learn the run's phantom either.
+/// and with the phantom still stripped: the provider's own answer stands, and a destination
+/// playpen did not mean to authenticate should not learn the run's phantom either. Unauthenticated
+/// means no credential header at all: an `Authorization` that carried the phantom is dropped
+/// whole, and any other header that carried it loses the phantom, and is dropped if nothing but
+/// whitespace is left.
 ///
 /// [spec §7.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#73-session-phantom
 fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
@@ -1336,10 +1339,17 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
             let value = std::str::from_utf8(value).unwrap_or_default();
             let replaced = match secret {
                 Some(ref secret) => value.replace(phantom, secret.as_str()),
+                // `Authorization` holds one credential (RFC 9110 §11.6.2): a scheme left with
+                // none is not unauthenticated, and a provider answers it `401 Bad credentials`.
+                None if name.eq_ignore_ascii_case("authorization") => continue,
                 // Stripped rather than forwarded: the phantom is not a secret, but it spends this
                 // run's credentials for anyone who learns it.
                 None => value.replace(phantom, ""),
             };
+            // A header the phantom was all of is dropped, not sent empty.
+            if replaced.trim().is_empty() {
+                continue;
+            }
             out.extend_from_slice(format!("{name}: {replaced}\r\n").as_bytes());
         } else {
             out.extend_from_slice(format!("{name}: ").as_bytes());
@@ -2101,21 +2111,76 @@ mod tests {
 
     /// A routed host whose path matches no prefix goes out **unauthenticated** — and with the
     /// phantom stripped even so: a destination playpen did not mean to authenticate should not
-    /// learn the run's phantom either.
+    /// learn the run's phantom either. Unauthenticated means no credential header: an
+    /// `Authorization` left holding a bare scheme is answered `401 Bad credentials`, not as a
+    /// request that sent none.
     #[test]
     fn a_path_that_matches_no_prefix_is_neither_authenticated_nor_given_the_phantom() {
         let broker = brokering(vec![unrestricted("/v1/", "the-real-secret")]);
         let phantom = broker.phantom.as_str().to_owned();
-        let head = format!(
-            "GET /other HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {phantom}\r\n\r\n"
+        let unrouted = |header: &str| {
+            let head = format!(
+                "GET /other HTTP/1.1\r\nHost: localhost\r\n{header}\r\nAccept: */*\r\n\r\n"
+            );
+            let rewritten = forwarded(&head, "localhost", &broker);
+            assert!(!rewritten.contains(&phantom), "{header}: {rewritten}");
+            assert!(
+                !rewritten.contains("the-real-secret"),
+                "{header}: {rewritten}"
+            );
+            assert!(
+                rewritten.contains("Accept: */*\r\n"),
+                "{header}: {rewritten}"
+            );
+            rewritten.to_ascii_lowercase()
+        };
+        // `Authorization` is dropped whole, whatever its scheme and however its name is cased.
+        for header in [
+            format!("Authorization: token {phantom}"),
+            format!("Authorization: Bearer {phantom}"),
+            format!("Authorization: Basic {phantom}"),
+            format!("authorization: Bearer {phantom}"),
+        ] {
+            let rewritten = unrouted(&header);
+            assert!(
+                !rewritten.contains("authorization"),
+                "{header}: {rewritten}"
+            );
+        }
+        // Any other header the phantom was all of is dropped rather than sent empty.
+        let rewritten = unrouted(&format!("x-api-key: {phantom}"));
+        assert!(!rewritten.contains("x-api-key"), "{rewritten}");
+        // One that held more keeps the rest.
+        let rewritten = unrouted(&format!("Cookie: a=1; t={phantom}"));
+        assert!(rewritten.contains("cookie: a=1; t=\r\n"), "{rewritten}");
+    }
+
+    /// Through a running broker, a request to an unrouted path on a routed host arrives upstream
+    /// with **no `Authorization` header at all**.
+    #[test]
+    fn an_unrouted_request_reaches_upstream_with_no_authorization() {
+        let phantom = Phantom::random().expect("a phantom");
+        let (answer, head) = exchanged(
+            unrestricted("/repos/cli/cli", "the-real-secret"),
+            phantom.clone(),
+            &format!(
+                "GET /repos/cli/go-gh HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: token {}\r\nAccept: application/json\r\n\r\n",
+                phantom.as_str()
+            ),
         );
-        let rewritten = forwarded(&head, "localhost", &broker);
-        assert!(!rewritten.contains(&phantom), "{rewritten}");
-        assert!(!rewritten.contains("the-real-secret"), "{rewritten}");
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
         assert!(
-            rewritten.contains("Authorization: Bearer \r\n"),
-            "{rewritten}"
+            head.starts_with("GET /repos/cli/go-gh HTTP/1.1\r\n"),
+            "{head}"
         );
+        assert!(
+            !head.to_ascii_lowercase().contains("authorization"),
+            "an Authorization header reached upstream: {head}"
+        );
+        assert!(!head.contains(phantom.as_str()), "{head}");
+        assert!(!head.contains("the-real-secret"), "{head}");
+        assert!(head.contains("Accept: application/json"), "{head}");
     }
 
     /// A request is authenticated with the route whose prefix matches it, and where two prefixes on
