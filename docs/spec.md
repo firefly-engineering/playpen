@@ -530,10 +530,16 @@ amended by [#30](https://github.com/firefly-engineering/playpen/issues/30)).
 
 **Injection substitutes in place.** The proxy finds the phantom in whichever header the client
 sent it in (`Authorization: Bearer`, `x-api-key`, …) and replaces it there with the real secret,
-so the request's shape is whatever the harness already sends. A request on a route that carries
-no phantom is forwarded unauthenticated. Serving a credential of one shape to a harness
-configured for another (an OAuth token to a harness that sends an API key) is **not specified**
-([§20](#20-handed-off-questions)).
+so the request's shape is whatever the harness already sends. An `Authorization: Basic`
+credential ([RFC 7617](https://www.rfc-editor.org/rfc/rfc7617.html)) carries the phantom encoded,
+as `base64(<user>:<phantom>)`, which is how git, `curl -u` and package managers send a password:
+the proxy decodes it, replaces the phantom with the secret and re-encodes it, keeping the scheme
+and the user as sent. Where no route authenticates the request, that header is dropped whole.
+The literal match comes first, so `Basic <phantom>` is substituted like any other header. **The
+phantom is never forwarded upstream in a header, literally or inside a `Basic` credential.** A
+request on a route that carries no phantom is forwarded unauthenticated. Serving a credential of
+one shape to a harness configured for another (an OAuth token to a harness that sends an API key)
+is **not specified** ([§20](#20-handed-off-questions)).
 
 ### 7.4 Attachment
 
@@ -2330,8 +2336,8 @@ Choices this spec made that no ticket decided. **Reviewed and accepted** in
   `target` is granted on its own. The spec requires policy to cover it, so the floor stays the
   only built-in grant. The cost is that a cask-installed `claude` needs its own toolchain root.
 - **C10. Injection substitutes in place** ([§7.3](#73-session-phantom)): the real secret replaces
-  the phantom in whichever header the client used. Serving a credential across shapes is handed
-  off ([§20](#20-handed-off-questions)).
+  the phantom in whichever header the client used, decoding a `Basic` credential to find it.
+  Serving a credential across shapes is handed off ([§20](#20-handed-off-questions)).
 - **C11. A live run is recognised by an advisory lock on a sidecar**
   ([ADR 0028](adr/0028-the-run-record-ring-evicts-history-and-never-a-live-run.md)), decided after
   #9 rather than reviewed in it. §14.1 specifies the invariant and not the mechanism, so a future
