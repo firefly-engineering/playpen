@@ -1050,6 +1050,39 @@ mod tests {
         assert!(dir("p", "claude").starts_with(state.join(AGENTS)));
     }
 
+    /// A name means the same state whichever policy file declares it ([ADR 0032]): two documents
+    /// at different paths, giving the same names a different reach, resolve to one agent state
+    /// directory, one persistent area and one `exclusive` lock.
+    ///
+    /// [ADR 0032]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md
+    #[test]
+    fn shared_names_share_state_across_policy_files() {
+        let declaring = |root: &str, file: &str| {
+            let text = serde_json::json!({
+                "version": 1,
+                "workspaces": {"w": {
+                    "roots": [{"path": root, "mode": "read"}],
+                    "areas": {"landing": {"lifetime": "persistent"}},
+                }},
+                "profiles": {"p": {"workspaces": ["w"], "toolchain": []}},
+            });
+            Policy::parse(&text.to_string(), Path::new(file)).expect("parses")
+        };
+        let (one, two) = (
+            declaring("/src/one", "/etc/playpen/policy.json"),
+            declaring("/src/two", "/run/generator/launch-1/policy.json"),
+        );
+        let (one, two) = (
+            layout_of(Path::new("/state"), &one),
+            layout_of(Path::new("/state"), &two),
+        );
+        assert_eq!(one.agent_state(), two.agent_state());
+        let landing = AreaRef::Area("w/landing".into());
+        assert!(one.area(&landing).is_some());
+        assert_eq!(one.area(&landing), two.area(&landing));
+        assert_eq!(one.lock(&one.areas[0]), two.lock(&two.areas[0]));
+    }
+
     /// Shared by every run of the profile, concurrently: the directory is the agent's, and the
     /// agent handles its own concurrency, so there is no lock and no `concurrency` field.
     #[test]

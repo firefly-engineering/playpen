@@ -343,7 +343,7 @@ apply. Selected from invocation context, never chosen by the agent.
 
 ## Policy
 
-The document declaring every profile, workspace and shim on a host. Located by a fixed
+The document declaring the profiles, workspaces and shims a launch can select. Located by a fixed
 ordered search path, first hit wins — never merged, so that "which rule won" always has
 one answer. Owner-authored; playpen refuses to launch if the policy it read sits inside
 anything the selected profile can write.
