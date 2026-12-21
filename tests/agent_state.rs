@@ -499,3 +499,29 @@ fn sharing_the_entry_point_of_a_kind_that_cannot_import_collides() {
         "{stderr}"
     );
 }
+
+/// An operator may seed the agent state directory before the first launch ([spec §5.6]): a launch
+/// takes a directory that already exists as it finds it, and leaves a file it did not write as it
+/// was.
+///
+/// [spec §5.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#56-agent-state-directory
+#[test]
+fn a_launch_takes_a_seeded_directory_as_it_finds_it() {
+    let fx = Fixture::new();
+    let policy = two_profiles(&fx);
+    let seeded = fx.state_home().join("playpen/agents/p/claude");
+    std::fs::create_dir_all(&seeded).expect("seed the directory");
+    let content = "{\"hasCompletedOnboarding\":true}";
+    std::fs::write(seeded.join(".claude.json"), content).expect("seed a file");
+    let dir = redirect(&fx, &policy, "p", "claude");
+    assert_eq!(
+        dir,
+        seeded.canonicalize().expect("canonical"),
+        "the seeded path is the one playpen uses"
+    );
+    assert_eq!(
+        std::fs::read_to_string(seeded.join(".claude.json")).expect("read"),
+        content,
+        "a launch rewrote a file it did not write"
+    );
+}

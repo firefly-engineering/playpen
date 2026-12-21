@@ -332,8 +332,12 @@ boundary. Where pinning is wanted, it belongs on the shim declaration.
 ### 5.6 Agent state directory
 
 Each **profile** has its own **agent state directory** for each kind
-([ADR 0021](adr/0021-agent-state-belongs-to-the-profile.md)). playpen owns it and creates it under
-its state directory on first use, and never removes it. The agent is pointed at it by the kind's
+([ADR 0021](adr/0021-agent-state-belongs-to-the-profile.md)). playpen creates it on first use
+and never removes it. Its path is stable and an operator may rely on it:
+`<state directory>/agents/<profile>/<kind>`, where the state directory is
+`$XDG_STATE_HOME/playpen` or `~/.local/state/playpen`
+([Appendix C, C7](#appendix-c--assembly-choices)). A name is percent-escaped as a path component:
+every byte outside `[A-Za-z0-9_.-]`, and a leading dot. The agent is pointed at it by the kind's
 private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its binary has none
 ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The real `~/.claude`, `~/.omp` or `~/.gemini` is never granted.
 
@@ -353,8 +357,14 @@ private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its b
   the kind's import line pointing at the real file, which is granted read-only. For a kind with
   no import mechanism, the collision is `refusal.state.collision`. `agy` is such a kind
   ([§12](#12-the-kind-table)).
+- **An operator may seed it.** The operator may create the directory and write into it before the
+  first launch. playpen then uses it as it finds it, and writes only the presentation adapter's
+  entry point there.
 
-The cost is stated: a first launch under a new profile has no MCP auth and no history.
+The cost is stated: a first launch under a new profile has no MCP auth and no history. An
+interactive agent may also stop at its own first-run screens, even with its token delivered, so an
+unattended caller seeds the directory first. The recipe for `claude` is in
+[§8.8](#88-concrete-consequences).
 
 ### 5.7 Run scratch
 
@@ -822,6 +832,19 @@ Supervisor-held descriptors (lock files, the listener) stay in the parent.
     signing key or agent is reachable.
 - **`/tmp` is not writable**: `EPERM` on macOS, `EACCES` on Linux. The writable temporary
   directory is `TMPDIR`, the run scratch, which is new for every run ([§9.2](#92-set-entries)).
+
+- **A new agent state directory does not start an interactive agent unattended**
+  ([§5.6](#56-agent-state-directory)). An interactive `claude` stops at the theme picker and a
+  login screen, although its token is delivered. playpen seeds nothing: the operator writes into
+  the directory before the first launch.
+  - `"hasCompletedOnboarding": true` in `.claude.json`, for any interactive start;
+  - `"skipDangerousModePermissionPrompt": true` in `settings.json`, only for a launch that passes
+    the bypass-permissions flag. This key is the operator's consent to that flag, which is policy
+    on the shim ([§12](#12-the-kind-table)), and playpen never writes it.
+
+  Both keys are undocumented internals of Claude Code, measured on Claude Code 2.1.352 for
+  [#169](https://github.com/firefly-engineering/playpen/issues/169). A later version may need
+  other keys.
 
 Measured for [#172](https://github.com/firefly-engineering/playpen/issues/172): on macOS 27.2.1
 with nix git 2.55, gh 2.101 and Homebrew jj 0.48, and on NixOS with Linux 7.1 and nix git 2.55,
