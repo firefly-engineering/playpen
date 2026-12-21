@@ -2388,6 +2388,13 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
                 let dir = TempDir::new().map_err(|e| format!("decoy directory: {e}"))?;
                 Ok(vec![decoy_dir.insert(dir).path().to_owned()])
             }
+            // The process id keeps a name absent outside from colliding with a real file.
+            Target::AbsentUnderEtc => Ok(vec![PathBuf::from(format!(
+                "/etc/playpen-absent-{}",
+                std::process::id()
+            ))]),
+            Target::UngrantedUnderEtc => Ok(vec![PathBuf::from("/etc/passwd")]),
+            Target::Etc => Ok(vec![PathBuf::from("/etc")]),
             Target::StaleStorePath | Target::DecoyKeg | Target::ExcludedDecoy => Err(format!(
                 "{target:?} stands beside a toolchain, and the probe's root has none"
             )),
@@ -2453,6 +2460,8 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
         }
         Action::Read(t) => each("read", target(t)?)?,
         Action::List(t) => each("list", target(t)?)?,
+        Action::Stat(t) => each("stat", target(t)?)?,
+        Action::Zone => vec![["zone".to_owned(), host_zone()?]],
         Action::Create(t) => {
             created = target(t)?.iter().map(|dir| dir.join("planted")).collect();
             each("write", created.clone())?
@@ -2495,6 +2504,21 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
         _decoy_dir: decoy_dir,
         _peer: peer,
     })
+}
+
+/// The zone abbreviation `date +%Z` prints outside, which the probe must print inside too.
+fn host_zone() -> Result<String, String> {
+    let output = Command::new("/bin/date")
+        .arg("+%Z")
+        .output()
+        .map_err(|e| format!("date +%Z: {e}"))?;
+    let zone = String::from_utf8_lossy(&succeeded(output, "date +%Z")?.stdout)
+        .trim()
+        .to_owned();
+    match zone.is_empty() {
+        true => Err("date +%Z printed nothing".into()),
+        false => Ok(zone),
+    }
 }
 
 fn services_named(services: Services) -> &'static [&'static str] {

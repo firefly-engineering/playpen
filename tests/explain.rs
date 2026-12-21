@@ -372,6 +372,24 @@ fn explain_resolves_a_profile_with_provenance_on_every_entry() {
     );
 }
 
+/// On macOS the floor grants the `/etc` link alone, and nothing grants `/private/etc` itself, which
+/// would make it listable ([#176](https://github.com/firefly-engineering/playpen/issues/176)).
+#[test]
+#[cfg(target_os = "macos")]
+fn explain_shows_the_floor_grants_the_etc_link_and_not_its_target() {
+    let fx = Fixture::new();
+    let form = resolved(&fx, &["p"], None);
+    let paths = form["paths"].as_array().expect("paths");
+    assert!(
+        paths.iter().any(|p| p["path"] == "/etc"
+            && p["from"] == "floor"
+            && p["access"] == "read"
+            && p["scope"] == "literal"),
+        "{form}"
+    );
+    assert!(!paths.iter().any(|p| p["path"] == "/private/etc"), "{form}");
+}
+
 /// The human form is rendered from the JSON one: every path and its provenance appear in it.
 #[test]
 fn the_human_form_shows_what_the_json_form_holds() {

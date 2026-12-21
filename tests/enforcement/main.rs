@@ -82,6 +82,10 @@ fn main() {
             a_positive_that_fails_outside_is_a_setup_failure,
         ),
         (
+            "an_absence_passes_only_on_enoent_both_sides",
+            an_absence_passes_only_on_enoent_both_sides,
+        ),
+        (
             "a_recorded_refusal_needs_the_exit_the_code_and_the_record",
             a_recorded_refusal_needs_the_exit_the_code_and_the_record,
         ),
@@ -318,6 +322,21 @@ fn a_positive_that_fails_outside_is_a_setup_failure() {
     assert!(matches!(verdict, Verdict::Setup(_)), "{verdict:?}");
     let verdict = judge(Expected::Succeeds, &Seen::Succeeded, &failed(libc::EPERM));
     assert!(matches!(verdict, Verdict::Fail(_)), "{verdict:?}");
+}
+
+fn an_absence_passes_only_on_enoent_both_sides() {
+    let absent = failed(libc::ENOENT);
+    assert_eq!(judge(Expected::Absent, &absent, &absent), Verdict::Pass);
+    // A denial inside is the very thing the row exists to catch.
+    for inside in [Seen::Succeeded, failed(common::DENIAL_ERRNOS[0])] {
+        let verdict = judge(Expected::Absent, &absent, &inside);
+        assert!(matches!(verdict, Verdict::Fail(_)), "{verdict:?}");
+    }
+    // A target present outside, or denied there, proves nothing inside.
+    for outside in [Seen::Succeeded, failed(common::DENIAL_ERRNOS[0])] {
+        let verdict = judge(Expected::Absent, &outside, &absent);
+        assert!(matches!(verdict, Verdict::Setup(_)), "{verdict:?}");
+    }
 }
 
 fn a_recorded_refusal_needs_the_exit_the_code_and_the_record() {

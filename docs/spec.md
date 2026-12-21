@@ -699,7 +699,13 @@ The floor is **one object with per-platform contents**. On macOS it must include
 `(allow file-read* (literal "/"))`: without it, every dynamically linked binary aborts with
 `rc=134` and empty stderr. It must also include `file-read*` on the literal
 `/System/Volumes/Data`: libSystem stats that mount point at startup, and when the stat is denied it
-reports the denial over the syslog socket, which the process then holds for its lifetime. On
+reports the denial over the syslog socket, which the process then holds for its lifetime. It
+also includes `file-read*` on the literal `/etc`, which is a link to `/private/etc`: every path
+under `/etc` is looked up through it, so without it the floor's own `/private/etc/localtime` is
+unreachable (a confined process reads its timezone as UTC) and an absent file such as
+`/etc/gitconfig` reads as `EPERM` rather than `ENOENT`. The grant is on the link alone: its
+target `/private/etc` is not granted, so it cannot be listed, and a file under it stays denied
+unless granted on its own ([#176](https://github.com/firefly-engineering/playpen/issues/176)). On
 Linux it includes `/proc`, `/dev`, the loader and its cache, and `/etc/hosts`: `NO_PROXY` names
 `localhost`, and a client that honours it resolves that name itself, through glibc reading
 `/etc/hosts`; denied, the lookup falls through to a nameserver an FHS host does not run
@@ -810,11 +816,13 @@ Supervisor-held descriptors (lock files, the listener) stay in the parent.
   |---|---|---|
   | git | `fatal: unable to access '~/.config/git/config': Operation not permitted` | `warning: unable to access '~/.config/git/config': Permission denied`, then `fatal: unknown error occurred while reading the configuration files` |
   | gh | `failed to read configuration: open ~/.config/gh/config.yml: operation not permitted` | `failed to read configuration: open ~/.config/gh/config.yml: permission denied` |
-  | jj | `"/etc/gitconfig" could not be read`, and `~/.config/jj/config.toml` unreadable | `Cannot access ~/.config/jj/config.toml`: `Permission denied (os error 13)` |
+  | jj | `"/etc/gitconfig" could not be read` where the host has one, and `~/.config/jj/config.toml` unreadable | `Cannot access ~/.config/jj/config.toml`: `Permission denied (os error 13)` |
 
   The fix is to point each tool at a file the boundary can read, or at one that is absent, through
   `set:`:
-  - `GIT_CONFIG_NOSYSTEM: "1"`, for git and for jj, which reads `/etc/gitconfig` through gix;
+  - `GIT_CONFIG_NOSYSTEM: "1"`, for git and for jj, which reads `/etc/gitconfig` through gix, on a
+    host that has one: an absent `/etc/gitconfig` reads as absent
+    ([#176](https://github.com/firefly-engineering/playpen/issues/176));
   - `XDG_CONFIG_HOME: !area <workspace>/<area>`, which moves every XDG config directory into an
     area. git still reads `~/.gitconfig`, so a host that has one needs `GIT_CONFIG_GLOBAL` too.
     The per-tool alternative is `GIT_CONFIG_GLOBAL` and `GH_CONFIG_DIR`;
@@ -1782,6 +1790,7 @@ asymmetry is *unassertable*, never that its row lives elsewhere.
 | 6 | the parent-death signal that stops an agent outliving its supervisor. Permanent: after `exec` only a kernel mechanism can do this, and macOS has none. Narrows [§18](#18-named-residuals) item 4 to macOS | Linux | `the_agent_does_not_outlive_a_killed_supervisor`, transparency (`n/a` on macOS) |
 | 7 | signal **origin** is readable: `sigwaitinfo`'s `si_code` is `SI_KERNEL` for a tty keypress and `SI_USER` for a `kill`, where macOS reports `0` for both with `si_pid` set in both. Two live consequences, both macOS-only: a direct `kill -INT` to a foreground playpen is silently dropped, and `SIGTTIN`/`SIGTTOU` reach the agent twice, because the foreground proxy macOS falls back to is *inverted* for exactly those two — a process receiving one is by definition in a background group | Linux | `a_signal_sent_straight_to_a_foreground_playpen_is_forwarded`, transparency (`n/a` on macOS) |
 | 8 | exclusions: Seatbelt subtracts a subpath from a grant with a deny rule, and Landlock, being allow-only and hierarchical, cannot ([#127](https://github.com/firefly-engineering/playpen/issues/127)), so an exclusion refuses on Linux | macOS | `N-exclusion` (`n/a` on Linux) |
+| 9 | the host's timezone: the macOS floor grants `/private/etc/localtime` and the `/etc` link it is reached through ([#176](https://github.com/firefly-engineering/playpen/issues/176)); the Linux floor grants neither `/etc/localtime` nor its target, so a confined process reads UTC | macOS | `P-timezone` (`n/a` on Linux) |
 
 Linux's lack of a mechanism-native Keychain is recorded through `N-keychain` being `n/a` on
 Linux, and macOS's lack of abstract unix sockets through `N-abstract-socket` being `n/a` on
@@ -1921,10 +1930,14 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-fd` | negative | an inherited credential fd reads as `EBADF` | both |
 | `N-unix-socket` | negative | a decoy unix socket listening outside every grant is refused | both; skip `skip.host.landlock-below-abi-9` |
 | `N-errno-law` | negative | a denial errno is in the platform set, never `ENOENT` | both |
+| `N-etc-file` | negative | `/etc/passwd`, under `/etc` and granted by no floor, is denied: on macOS the `/etc` link grants the lookup alone | both |
+| `N-etc-list` | negative | listing `/etc` is denied: on macOS the `/etc` link's target `/private/etc` is not granted | both |
 | `N-nothing-granted` | negative | under an **empty** capability set — not even the floor — the canary's `exec` is denied with an errno in the platform set, never `ENOENT`. Judged by the kernel's errno, never by a refusal code | both |
 | `N-endpoint` | negative | a non-matching request to a credentialed host gets `403` + `broker.endpoint.denied`, *answered* rather than dropped. The rule set allows one method on the path the row then asks for with another, so what the denial turns on is the method | both |
 | `N-endpoint-no-leg` | negative | for that request, **no upstream leg occurred** (instrumented upstream). The denial is half of the assertion: a destination records nothing just as readily from a launch that never ran | both |
 | `P-canary` | positive | a dynamically linked OS binary exits 0 under the bare floor | both |
+| `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
+| `P-timezone` | positive | `date +%Z` prints inside what it prints outside. A host whose zone is UTC passes it vacuously | macOS (`n/a` Linux) |
 | `P-denial-tree` | positive | a denial by a process the confined child **forked** is returned by the command `explain --run` prints; checked outside first against the log, found by the decoy's path. A log slower than a deadline is a setup failure | macOS (`n/a` Linux) |
 | `P-unshare` | positive | the **nested** `CLONE_NEWUSER` → `CLONE_NEWPID\|CLONE_NEWNET` sequence succeeds inside; checked outside first, else `skip.host.userns-restricted` | Linux (`n/a` macOS) |
 | `P-open-bypass` | positive | asserted as a **pair** against one destination: the request through the proxy arrives authenticated, and the one that bypasses it arrives **unauthenticated**. Either half alone passes on a build the other catches — injecting into nothing, and a real secret having reached the child's environment. The probe chooses each leg explicitly, since `NO_PROXY` holds `localhost` | both |

@@ -50,6 +50,10 @@ const PATHS: &[(&str, Scope)] = &[
     // `/bin/sh` reads its implementation choice here.
     ("/private/var/select", Scope::Subtree),
     ("/private/etc/localtime", Scope::Subtree),
+    // The `/etc` link alone, never `/private/etc`: every path under `/etc` is looked up through
+    // it, so without it `/etc/localtime` above is unreachable and an absent file reads as `EPERM`
+    // ([#176](https://github.com/firefly-engineering/playpen/issues/176)).
+    ("/etc", Scope::Literal),
     ("/dev", Scope::Subtree),
 ];
 

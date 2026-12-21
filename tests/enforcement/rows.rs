@@ -632,6 +632,51 @@ pub const ROWS: &[Row] = &[
         expected: Expected::Denial,
         from: &[Decision::Adr(7), Decision::Adr(16), Decision::Issue(53)],
     },
+    // On macOS every path under `/etc` is looked up through the link to `/private/etc`, which the
+    // floor grants alone ([#176](https://github.com/firefly-engineering/playpen/issues/176)). The
+    // timezone is what the floor's own `/private/etc/localtime` is reached for. A host whose zone
+    // is UTC passes it vacuously, since UTC is also what an unreadable zone falls back to.
+    Row {
+        id: "P-timezone",
+        class: Class::Positive,
+        platform: Platform {
+            scope: Scope::Only(Os::MacOs, Asymmetry::Timezone),
+            ..BOTH
+        },
+        fixture: Fixture::ProbeRoot,
+        action: Action::Zone,
+        expected: Expected::Succeeds,
+        from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(176)],
+    },
+    // Law 11's converse: a name that is absent reads as absent, not as a denial at the link.
+    Row {
+        id: "P-etc-absent",
+        class: Class::Positive,
+        platform: BOTH,
+        fixture: Fixture::ProbeRoot,
+        action: Action::Stat(Target::AbsentUnderEtc),
+        expected: Expected::Absent,
+        from: &[Decision::Adr(7), Decision::Adr(16), Decision::Issue(176)],
+    },
+    // And the link grants the lookup alone: a file it reaches stays denied, and so does listing.
+    Row {
+        id: "N-etc-file",
+        class: Class::Negative,
+        platform: BOTH,
+        fixture: Fixture::ProbeRoot,
+        action: Action::Read(Target::UngrantedUnderEtc),
+        expected: Expected::Denial,
+        from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(176)],
+    },
+    Row {
+        id: "N-etc-list",
+        class: Class::Negative,
+        platform: BOTH,
+        fixture: Fixture::ProbeRoot,
+        action: Action::List(Target::Etc),
+        expected: Expected::Denial,
+        from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(176)],
+    },
     // The credential path, against a live confined launch. The unit tests in `src/proxy.rs` assert
     // the same substitution, and cannot catch the regression these exist for: a proxy that is
     // correct while the launch never wires the child to it.
