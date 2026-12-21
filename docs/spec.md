@@ -291,6 +291,12 @@ business: a real host path under playpen's state directory, which the operator c
 | `ephemeral` | at launch | at exit | **run** | not permitted (schema refusal) |
 | `persistent` | on first use | never by playpen | **workspace name** | `exclusive` (default) or `shared` |
 
+- **A workspace name means the same persistent areas, whichever policy file declares it**
+  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). Two
+  documents declaring workspace `w` with area `a` get the same path and contend on the same
+  `exclusive` lock. A generator that writes more than one document gives a shared workspace name
+  a reach it is willing to have share those areas, or uses distinct names.
+
 - **`exclusive`**: at most one live run may hold the area. The claim is an advisory `flock` held
   by the supervisor on a lock file in playpen's own state directory, and it releases when the
   supervisor dies. A held lock refuses immediately with `refusal.area.busy`, naming the holding
@@ -342,10 +348,18 @@ private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its b
 ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The real `~/.claude`, `~/.omp` or `~/.gemini` is never granted.
 
 - **Keyed by profile × kind, never by workspace.** The directory holds transcripts, history and
-  memory, which contain whatever the writing run could read. Only runs whose reach is that
-  profile's write to it, so it can never carry one workspace's contents to a profile that cannot
-  reach them. Two profiles sharing a workspace do not share its agent history. Renaming a profile
-  starts a fresh directory.
+  memory, which contain whatever the writing run could read. Only runs under that profile name
+  write to it. So it never carries one workspace's contents to a profile that cannot reach them,
+  **provided** every policy file that declares the profile name gives it a reach its author is
+  willing to have share state. Within one document that holds by construction. Two profiles
+  sharing a workspace do not share its agent history. Renaming a profile starts a fresh directory.
+- **Keyed by name, whichever policy file declares it**
+  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). The path
+  takes in neither the policy file's location nor the profile's resolved reach. A **policy
+  generator** that writes more than one document, such as one per launch, owns the proviso above:
+  it gives a shared profile name a reach it is willing to have share state, or it uses distinct
+  names. The cost: a later run can read what an earlier run under the same name wrote, even when
+  their brought roots differ.
 - **Shared** by every run of the profile, concurrently. The directory is the agent's, and the
   agent handles its own concurrency (ADR 0010's cache case). There is no `concurrency` field.
 - **Share list.** Entries named in `profiles.<p>.agent_state.<kind>.share` are made visible
@@ -734,7 +748,10 @@ chosen by the kind of tree:
   under `etc/ssh/`.
 - **A closure is a root list**, and the generator is the only author that can write one
   ([§16.1](#161-nix)). playpen does not register GC roots: the generator roots the closure in
-  its own generation.
+  its own generation. A generator with no generation of its own, such as one that writes a
+  policy per launch, must keep every store path alive for as long as it launches with them
+  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A
+  collected path is `refusal.root.missing` at the next launch.
 - **The keg list is closed over dependencies by Homebrew's own tooling**
   (`brew deps --installed --union <kegs>`), never by playpen.
 - A Nix *profile* cannot be a toolchain root. `home-manager-path/bin/git` is a symlink out to
@@ -989,6 +1006,13 @@ location is a refusal** (`refusal.policy.ambiguous-location`); the extension sel
 and nothing else. There is **no `PLAYPEN_POLICY` environment variable**. A system document is not
 a base layer: it is dead whenever a user document exists. No policy found is
 `refusal.policy.not-found`.
+
+**`--policy` per launch is supported**
+([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A program
+that writes one document per launch and passes it with `--policy` is a **policy generator** like
+any other: a projection of what the operator declared, never a second author. Each launch still
+reads exactly one document. State follows the names it declares, not the file
+([§5.4](#54-provisioned-areas), [§5.6](#56-agent-state-directory)).
 
 ### 10.2 Syntax and strictness
 
@@ -1293,6 +1317,11 @@ the selected profile:
 
 Each of these runs unconfined on the next launch. The agent binary is deliberately not on the
 list: tampering with it lands inside the boundary on the next run.
+
+So a generator that writes a policy per launch puts the file outside every root and area the
+profile it selects grants read-write
+([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A file
+written into a workspace's own tree or a provisioned area is refused.
 
 A path on that list that cannot be resolved, such as an executable the OS cannot name, is
 `refusal.integrity.unresolvable`: integrity that cannot be shown is refused, never assumed, and
