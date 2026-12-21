@@ -11,6 +11,10 @@ let
   pkgs = nixpkgs.legacyPackages.${system};
   inherit (pkgs) lib;
   playpen = self.packages.${system}.playpen;
+  jjConfig = pkgs.writeText "jj-config.toml" ''
+    user = { name = "playpen agent", email = "agent@example.invalid" }
+    signing.behavior = "drop"
+  '';
 
   # Every shape the option tree has to carry: a tagged union, a one-of table, a tag-or-string
   # value, a free-form table, and a closure and a shipped endpoint rule set spliced in by name.
@@ -35,6 +39,7 @@ let
           concurrency = "shared";
         };
         target.lifetime = "ephemeral";
+        xdg-config.lifetime = "ephemeral";
       };
       forge.org = "firefly-engineering";
       credentials = [
@@ -49,11 +54,19 @@ let
     };
     profiles.p = {
       workspaces = [ "w" ];
-      toolchain = self.lib.closureRoots [ pkgs.hello ];
+      toolchain = self.lib.closureRoots [
+        pkgs.hello
+        jjConfig
+      ];
       env = {
         fragments = [ "rust" ];
         set = {
           CARGO_HOME.area = "w/cache";
+          # The host PATH names profile directories no grant covers (spec §8.8).
+          PATH = lib.makeBinPath [ pkgs.hello ];
+          GIT_CONFIG_NOSYSTEM = "1";
+          XDG_CONFIG_HOME.area = "w/xdg-config";
+          JJ_CONFIG = "${jjConfig}";
           GIT_AUTHOR_NAME = "playpen agent";
         };
       };
@@ -116,10 +129,17 @@ in
     # Unset options are absent, never null.
     ! grep -q null ${document}
     [ "$(yq '.profiles.p.env.set.CARGO_HOME.area' ${document})" = w/cache ]
+    # A store path is a literal value, never a module to import.
+    [ "$(yq '.profiles.p.env.set.JJ_CONFIG' ${document})" = ${jjConfig} ]
     [ "$(yq -o=json -I=0 '.fragments.endpoints["github-git-read-only"]' ${document})" = \
       "$(yq -p=json -o=json -I=0 . ${../endpoints/github-git-read-only.json})" ]
     [ "$(yq '.profiles.p.toolchain[].path' ${document})" = "$(cat ${
-      pkgs.closureInfo { rootPaths = [ pkgs.hello ]; }
+      pkgs.closureInfo {
+        rootPaths = [
+          pkgs.hello
+          jjConfig
+        ];
+      }
     }/store-paths)" ]
     touch $out
   '';

@@ -68,7 +68,12 @@ let
       else if lib.all isWord variants then
         types.enum (lib.concatMap words variants)
       else
-        types.oneOf (map typeOf variants)
+        # Strings first: a submodule accepts a string naming a path and imports it as a module, so
+        # a store path given as an `env.set` value would be read as Nix rather than kept as text.
+        let
+          isString = v: (v.type or null) == "string";
+        in
+        types.oneOf (map typeOf (lib.filter isString variants ++ lib.filter (v: !isString v) variants))
     else if lib.isList type then
       types.nullOr (typeOf (node // { type = lib.head (lib.remove "null" type); }))
     else if isTable node then
