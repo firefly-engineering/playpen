@@ -465,10 +465,17 @@ A **credential route** pairs:
 
 The proxy matches a request against **host plus literal path prefix**. Because forges and most
 SaaS APIs carry the org in the path, this keeps two workspaces' credentials distinct *in use*,
-not merely at minting. Two routes on one host where neither prefix strictly extends the other
-are **ambiguous**, and playpen refuses (`refusal.route.ambiguous`, naming both routes and the
-host). Longest-prefix-wins would silently authenticate a request with the wrong workspace's
-credential.
+not merely at minting. Among the routes matching a request, the **longest** prefix wins; a request
+on a routed host matching no prefix goes out unauthenticated. Comparison is literal and byte-wise,
+so `/repos/org-a` is a prefix of `/repos/org-ab`. Within one profile's routes, two on one host
+are:
+
+- **disjoint** (neither prefix starts with the other): accepted. No path starts with both, so a
+  request matches at most one.
+- **nested** (one prefix starts with the other): accepted. A request under the longer gets the
+  longer route; one under only the shorter gets the shorter.
+- **equal**: **ambiguous**, and playpen refuses (`refusal.route.ambiguous`, naming both routes,
+  the host and the shared prefix). Longest-prefix-wins would be a tie broken silently.
 
 ### 7.2 Minters
 
@@ -2182,7 +2189,7 @@ for a refusal no row can reach, and is named, entry by entry, in its unprovoked 
 | `refusal.fragment.unknown` | coherence | a reference to an undeclared environment fragment |
 | `refusal.minter.unknown` | coherence | a route names an undeclared minter |
 | `refusal.area.unknown` | coherence | an `!area` reference dangles |
-| `refusal.route.ambiguous` | coherence | two routes on one host, neither prefix extending the other |
+| `refusal.route.ambiguous` | coherence | two routes on one host with the same prefix |
 | `refusal.endpoint.unknown` † | coherence | a reference to an undeclared endpoint rule set |
 | `refusal.endpoint.unsatisfiable` † | coherence | a rule set that no path under the route's prefix can match |
 | `refusal.env.reserved` † | coherence; launch for `HOME` | a policy entry collides with a reserved name ([§9.2](#92-set-entries)). `HOME` is reserved only in a run of a kind that redirects through it, which only a launch knows |

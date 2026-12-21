@@ -796,9 +796,9 @@ impl Broker {
         self.routes
             .iter()
             .filter(|route| route.host == host && path.starts_with(&route.path_prefix))
-            // The longest prefix among those that match. The coherence tier has already refused a
-            // profile with two routes on one host whose prefixes are not ordered by strict
-            // extension, so among what is left there is exactly one longest and no tie to break.
+            // The longest prefix among those that match. Two matching prefixes are nested, and the
+            // coherence tier has already refused equal ones on one host, so there is exactly one
+            // longest and no tie to break.
             .max_by_key(|route| route.path_prefix.len())
     }
 }
@@ -2245,8 +2245,8 @@ mod tests {
     }
 
     /// A request is authenticated with the route whose prefix matches it, and where two prefixes on
-    /// one host both match, with the longer. The coherence tier has refused every pair that is not
-    /// ordered by strict extension, so "the longer" is never a tie.
+    /// one host both match, with the longer. The coherence tier has refused equal prefixes on one
+    /// host, so "the longer" is never a tie.
     #[test]
     fn the_route_whose_prefix_matches_is_the_one_that_authenticates() {
         let broker = brokering(vec![
@@ -2287,6 +2287,36 @@ mod tests {
             rewritten.contains("Authorization: Bearer the-workspace-secret"),
             "{rewritten}"
         );
+    }
+
+    /// Disjoint prefixes on one host never both match a path: each request gets its own route's
+    /// secret, and one under neither gets no credential at all.
+    #[test]
+    fn disjoint_prefixes_on_one_host_each_authenticate_their_own_requests() {
+        let broker = brokering(vec![
+            unrestricted("/repos/org-a/", "the-a-secret"),
+            unrestricted("/repos/org-b/", "the-b-secret"),
+        ]);
+        let phantom = broker.phantom.as_str().to_owned();
+        let authenticated = |path: &str| {
+            let head = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {phantom}\r\n\r\n"
+            );
+            forwarded(&head, "localhost", &broker)
+        };
+        let a = authenticated("/repos/org-a/notes");
+        assert!(a.contains("Authorization: Bearer the-a-secret"), "{a}");
+        assert!(!a.contains("the-b-secret"), "{a}");
+        let b = authenticated("/repos/org-b/notes");
+        assert!(b.contains("Authorization: Bearer the-b-secret"), "{b}");
+        assert!(!b.contains("the-a-secret"), "{b}");
+        let neither = authenticated("/repos/org-c/notes");
+        assert!(
+            !neither.to_ascii_lowercase().contains("authorization"),
+            "{neither}"
+        );
+        assert!(!neither.contains(&phantom), "{neither}");
+        assert!(!neither.contains("secret"), "{neither}");
     }
 
     /// The phantom is replaced in whichever header carried it, and nowhere else: a path or a

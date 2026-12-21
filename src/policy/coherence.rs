@@ -372,11 +372,10 @@ fn minters_are_declared(loaded: &Loaded) -> Result<(), Refusal> {
     }
 }
 
-/// Every profile's routes on one host are ordered by strict prefix extension
-/// (`refusal.route.ambiguous`): `path_prefix` is the proxy's **selector**, so for the selection to
-/// be determinate one of any two prefixes on a host must strictly extend the other, and the longer
-/// wins ([spec §7.1]). Longest-prefix-wins over an unordered pair is a tie broken silently, which
-/// would authenticate a request with the wrong workspace's credential.
+/// No profile has two routes on one host with the same prefix (`refusal.route.ambiguous`):
+/// `path_prefix` is the proxy's **selector**, and among the routes matching a request the longest
+/// prefix wins ([spec §7.1]). Only equal prefixes can tie. Disjoint ones never both match one
+/// path, and of nested ones the longer is the single winner.
 ///
 /// Held per profile over the set a launch would resolve — its workspaces' routes and its own
 /// ([`crate::minter::attached`]) — because two routes collide only where one run sees both.
@@ -388,20 +387,18 @@ fn routes_are_unambiguous(loaded: &Loaded) -> Result<(), Refusal> {
         let routes = crate::minter::attached(policy, profile, selected);
         for (i, (from, route, _)) in routes.iter().enumerate() {
             for (other, against, _) in &routes[i + 1..] {
-                if against.host != route.host || extends(&route.path_prefix, &against.path_prefix) {
+                if against.host != route.host || against.path_prefix != route.path_prefix {
                     continue;
                 }
                 return Err(Refusal::new(
                     Code::RouteAmbiguous,
                     format!(
-                        "{}: profile {profile:?} has two routes on host {:?} where neither path \
-                         prefix extends the other: {from}.path_prefix is {:?} and \
-                         {other}.path_prefix is {:?}; which credential a request gets would be a \
-                         silent tie",
+                        "{}: profile {profile:?} has two routes on host {:?} with the same path \
+                         prefix: {from}.path_prefix and {other}.path_prefix are both {:?}; which \
+                         credential a request gets would be a silent tie",
                         path.display(),
                         route.host,
                         route.path_prefix,
-                        against.path_prefix,
                     ),
                 ));
             }
@@ -499,12 +496,6 @@ fn routes(policy: &super::Policy) -> impl Iterator<Item = (String, &super::Route
             .map(move |(i, route)| (format!("profile:{name}.credentials[{i}]"), route))
     });
     workspaces.chain(profiles)
-}
-
-/// Whether one of `a` and `b` **strictly** extends the other: equal prefixes are not ordered, so
-/// they are as ambiguous as disjoint ones.
-fn extends(a: &str, b: &str) -> bool {
-    a != b && (a.starts_with(b) || b.starts_with(a))
 }
 
 /// `names`, comma-separated, or `none`. Every refusal that says "and here is what *is* declared"
@@ -889,8 +880,8 @@ workspaces:
     }
 
     #[test]
-    fn routes_on_one_host_must_be_ordered_by_strict_prefix_extension() {
-        // The longer strictly extends the shorter: the proxy's selection is determinate.
+    fn nested_prefixes_on_one_host_are_coherent() {
+        // The longer extends the shorter: the proxy's selection is determinate.
         assert_eq!(
             checked(&routed(&[(
                 "workspace:w",
@@ -898,34 +889,59 @@ workspaces:
             )])),
             Ok(())
         );
-        // One host each: nothing to order.
+        // A profile route on `/` and a workspace route under it are one nested pair.
+        assert_eq!(
+            checked(&routed(&[
+                ("workspace:w", &[("api.example", "/repos/org-a/")]),
+                ("profile:p", &[("api.example", "/")]),
+            ])),
+            Ok(())
+        );
+        // Byte-wise, as the broker matches: `/repos/org-a` is a prefix of `/repos/org-ab`.
         assert_eq!(
             checked(&routed(&[(
                 "workspace:w",
-                &[("a.example", "/one/"), ("b.example", "/two/")],
+                &[
+                    ("api.example", "/repos/org-a"),
+                    ("api.example", "/repos/org-ab")
+                ],
             )])),
             Ok(())
         );
     }
 
+    /// Disjoint prefixes never both match one path, so there is nothing to tie.
     #[test]
-    fn two_disjoint_prefixes_on_one_host_are_ambiguous() {
-        let refusal = checked(&routed(&[(
-            "workspace:w",
-            &[("api.example", "/repos/a/"), ("api.example", "/repos/b/")],
-        )]))
-        .expect_err("refused");
-        assert_eq!(refusal.code, Code::RouteAmbiguous);
-        assert!(refusal.message().contains("\"api.example\""), "{refusal}");
-        assert!(
-            refusal.message().contains("workspace:w.credentials[0]")
-                && refusal.message().contains("workspace:w.credentials[1]"),
-            "{refusal}"
+    fn disjoint_prefixes_on_one_host_are_coherent() {
+        assert_eq!(
+            checked(&routed(&[(
+                "workspace:w",
+                &[
+                    ("api.example", "/repos/org-a/"),
+                    ("api.example", "/repos/org-b/")
+                ],
+            )])),
+            Ok(())
         );
-        assert!(
-            refusal.message().contains("\"/repos/a/\"")
-                && refusal.message().contains("\"/repos/b/\""),
-            "{refusal}"
+        // Two workspaces of one profile, the case a forge's org-in-the-path is for.
+        assert_eq!(
+            checked(&routed(&[
+                ("workspace:a", &[("api.example", "/repos/org-a/")]),
+                ("workspace:b", &[("api.example", "/repos/org-b/")]),
+            ])),
+            Ok(())
+        );
+    }
+
+    /// Equal prefixes on different hosts never meet one request.
+    #[test]
+    fn equal_prefixes_on_different_hosts_are_coherent() {
+        assert_eq!(
+            checked(&routed(&[(
+                "workspace:w",
+                &[("a.example", "/repos/"), ("b.example", "/repos/")],
+            )])),
+            Ok(())
         );
     }
 
@@ -1041,7 +1057,7 @@ profiles:
         );
     }
 
-    /// Equal prefixes are the case longest-prefix-wins would break by arbitrary tie.
+    /// Equal prefixes are the one case longest-prefix-wins would break by arbitrary tie.
     #[test]
     fn two_equal_prefixes_on_one_host_are_ambiguous() {
         let refusal = checked(&routed(&[(
@@ -1050,6 +1066,14 @@ profiles:
         )]))
         .expect_err("refused");
         assert_eq!(refusal.code, Code::RouteAmbiguous);
+        assert!(refusal.message().contains("\"api.example\""), "{refusal}");
+        assert!(
+            refusal.message().contains("workspace:w.credentials[0]")
+                && refusal.message().contains("workspace:w.credentials[1]"),
+            "{refusal}"
+        );
+        assert!(refusal.message().contains("\"/repos/\""), "{refusal}");
+        assert!(refusal.message().contains("same path prefix"), "{refusal}");
     }
 
     /// The pair that collides is the one a *run* sees: a workspace route and the profile's own.
@@ -1057,7 +1081,7 @@ profiles:
     fn a_workspace_route_and_its_profiles_own_are_one_set() {
         let refusal = checked(&routed(&[
             ("workspace:w", &[("api.example", "/a/")]),
-            ("profile:p", &[("api.example", "/b/")]),
+            ("profile:p", &[("api.example", "/a/")]),
         ]))
         .expect_err("refused");
         assert_eq!(refusal.code, Code::RouteAmbiguous);
@@ -1084,7 +1108,7 @@ workspaces:
   b:
     roots: []
     credentials:
-      - { host: api.example, path_prefix: /b/, minter: m, delivery: { env: B } }
+      - { host: api.example, path_prefix: /a/, minter: m, delivery: { env: B } }
 profiles:
   only-a: { workspaces: [a], toolchain: [] }
   only-b: { workspaces: [b], toolchain: [] }
