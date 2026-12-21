@@ -93,3 +93,7 @@ the real home is still denied at its real path. What changes is that one kind's 
   under it, as for the other kinds.
 - **The config-root entry is unaffected.** It is computed from the child's constructed `HOME`
   already, and no kind has both.
+
+- _Amended by [ADR 0033](0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md) ([#188](https://github.com/firefly-engineering/playpen/issues/188)): the credential path is settled. agy's login is a real credential in the agent
+  state directory, made by the operator running `agy login --no-browser` confined. The kind still
+  does not wait for it._

@@ -58,7 +58,8 @@ binary run under a **profile**. It enforces two things on that tree:
   a declared toolchain;
 - **credential confinement**: real secrets are minted outside the boundary and held by a
   **proxy** that injects them, only a **session phantom** crosses the boundary, and
-  **credential oracles** such as `ssh-agent` are unreachable.
+  **credential oracles** such as `ssh-agent` are unreachable. One exception is per kind: a kind
+  the broker has no phantom path for keeps its own login inside the boundary (`agy`, [§12](#12-the-kind-table)).
 
 The network itself is **not** confined. The agent may reach any host; it simply cannot
 authenticate anywhere except through the proxy ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)).
@@ -236,7 +237,9 @@ playpen claims **credential confinement** and nothing else about the network
 *traffic confinement* of ADR 0004 and ADR 0013). It is enforced by construction (the environment
 is built from nothing, so no real secret is ever written into it) and by the mechanism (credentials
 at rest and unix-socket **credential oracles** are unreachable). An agent that bypasses the proxy
-reaches the network and merely fails to authenticate.
+reaches the network and merely fails to authenticate. The claim does not cover the login of a
+kind the broker has no phantom path for, which sits inside the boundary
+([§7.3](#73-session-phantom), [ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)).
 
 ---
 
@@ -292,7 +295,7 @@ business: a real host path under playpen's state directory, which the operator c
 | `persistent` | on first use | never by playpen | **workspace name** | `exclusive` (default) or `shared` |
 
 - **A workspace name means the same persistent areas, whichever policy file declares it**
-  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). Two
+  ([ADR 0033](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). Two
   documents declaring workspace `w` with area `a` get the same path and contend on the same
   `exclusive` lock. A generator that writes more than one document gives a shared workspace name
   a reach it is willing to have share those areas, or uses distinct names.
@@ -354,7 +357,7 @@ private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its b
   willing to have share state. Within one document that holds by construction. Two profiles
   sharing a workspace do not share its agent history. Renaming a profile starts a fresh directory.
 - **Keyed by name, whichever policy file declares it**
-  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). The path
+  ([ADR 0033](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). The path
   takes in neither the policy file's location nor the profile's resolved reach. A **policy
   generator** that writes more than one document, such as one per launch, owns the proviso above:
   it gives a shared profile name a reach it is willing to have share state, or it uses distinct
@@ -547,8 +550,16 @@ There is one random bearer token per run, the **session phantom**, delivered int
 `delivery` variable. There is one phantom per run rather than one per credential, because
 delivery cannot hand one tool a choice between two values. When the agent presents it, the
 proxy strips it and injects the route's real secret. **There is no mode in which a real secret
-enters the sandbox's environment or filesystem.** nono's `--env-credential` shape is not
-offered, even as an opt-in.
+enters the sandbox's environment or filesystem by playpen's hand.** nono's `--env-credential`
+shape is not offered, even as an opt-in.
+
+**One exception, bounded per kind: a kind the broker has no phantom path for keeps its own login
+inside the boundary** ([ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)). It is named in the kind table
+([§12](#12-the-kind-table)), **never by policy**: no policy field can ask for it. Today it is `agy`
+alone. playpen makes, seeds and reads none of that login. For that login credential confinement
+does not hold: the whole confined tree can read it, it is not scoped to the run, and it is not
+revoked at exit ([§18](#18-named-residuals)). A phantom stays the preferred form, and a kind
+leaves the exception when the broker gains a phantom path for it.
 
 The phantom works in both directions:
 
@@ -615,6 +626,10 @@ store ([ADR 0018](adr/0018-playpen-authenticates-outside-the-boundary.md), amend
   effect ships with the minter interface.
 - A profile with no route for the agent's own model API still launches, and the agent gets the
   provider's `401`.
+- **A kind the broker has no phantom path for is logged in confined.** The operator runs its own
+  login inside the boundary, and the login stays in the agent state directory
+  ([§7.3](#73-session-phantom), [ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)). For `agy` that is
+  `agy login --no-browser` ([§12](#12-the-kind-table)).
 
 ### 7.6 Endpoint rule sets
 
@@ -763,7 +778,7 @@ chosen by the kind of tree:
   ([§16.1](#161-nix)). playpen does not register GC roots: the generator roots the closure in
   its own generation. A generator with no generation of its own, such as one that writes a
   policy per launch, must keep every store path alive for as long as it launches with them
-  ([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A
+  ([ADR 0033](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A
   collected path is `refusal.root.missing` at the next launch.
 - **The keg list is closed over dependencies by Homebrew's own tooling**
   (`brew deps --installed --union <kegs>`), never by playpen.
@@ -1023,7 +1038,7 @@ a base layer: it is dead whenever a user document exists. No policy found is
 `refusal.policy.not-found`.
 
 **`--policy` per launch is supported**
-([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A program
+([ADR 0033](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A program
 that writes one document per launch and passes it with `--policy` is a **policy generator** like
 any other: a projection of what the operator declared, never a second author. Each launch still
 reads exactly one document. State follows the names it declares, not the file
@@ -1335,7 +1350,7 @@ list: tampering with it lands inside the boundary on the next run.
 
 So a generator that writes a policy per launch puts the file outside every root and area the
 profile it selects grants read-write
-([ADR 0032](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A file
+([ADR 0033](adr/0032-state-is-keyed-by-name-whichever-policy-file-declares-it.md)). A file
 written into a workspace's own tree or a provisioned area is refused.
 
 A path on that list that cannot be resolved, such as an executable the OS cannot name, is
@@ -1361,10 +1376,11 @@ where `HOME` moves each of them whole. `agy` is the one kind that redirects thro
 | Agent home (where a share entry resolves) | `~/.claude` | `~/.omp/agent` | `~/.gemini` |
 | Suppression table | `CLAUDE_CODE_SANDBOXED=1` | — | — |
 | Scratch entries | `CLAUDE_CODE_TMPDIR` | — | — |
-| Proxy entries | — | `PI_PROXY` | — (no route yet) |
+| Proxy entries | — | `PI_PROXY` | — (no route) |
 | Config-root entry | — | `PI_CONFIG_DIR` | — |
 | Presentation adapter | renders the manifest into `CLAUDE.md` in the agent state directory; imports with `@<path>` | same, into `AGENTS.md`; imports with `@<path>` | same, into `.gemini/AGENTS.md`; no import, so sharing `AGENTS.md` is `refusal.state.collision` |
-| Liveness invocation | trivial no-network invocation, plus one task through the proxy | same | trivial no-network invocation (`agy agents`); the task waits for the credential |
+| Credential | a phantom, through a route | same | a real login inside the boundary, in the agent state directory ([ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)) |
+| Liveness invocation | trivial no-network invocation, plus one task through the proxy | same | trivial no-network invocation (`agy agents`), which must make its state in the agent state directory; no task, since playpen makes no login |
 
 - **`agy` is antigravity 1.6.0, measured confined on macOS 27**
   ([#177](https://github.com/firefly-engineering/playpen/issues/177)). It has no private
@@ -1379,7 +1395,21 @@ where `HOME` moves each of them whole. `agy` is the one kind that redirects thro
   `~/.gemini/GEMINI.md` both as global rules, so the adapter takes `AGENTS.md` and an operator's
   `GEMINI.md` is linked beside it. Its `@[label](path)` include reaches only files under the
   rule's own directory: an absolute path, a `../` path and a symlink out are left unexpanded. A
-  confined `agy` is signed out: it has no credential route yet.
+  confined `agy` starts signed out: the broker has no phantom path for it
+  ([#189](https://github.com/firefly-engineering/playpen/issues/189)), because agy refreshes at
+  start whatever the expiry says, sending its refresh token in the body of a `POST` to
+  `oauth2.googleapis.com`, and the broker swaps a header only. Its credential is therefore a real
+  login inside the boundary, the one kind-table exception to [§7.3](#73-session-phantom)
+  ([ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)).
+  Confined, its Keychain call (`/usr/bin/security`) is denied, and it falls back to
+  `.gemini/antigravity-cli/antigravity-oauth-token-unified` under the moved `HOME` (JSON holding an
+  access token, a refresh token and an expiry), read only when an empty
+  `.gemini/antigravity-unified-session` sits beside `.gemini/antigravity-cli`. The operator makes
+  both by running `agy login --no-browser` confined. playpen makes, seeds and copies neither.
+  These file names are agy 1.6.0's, measured on macOS 27 in the agy spike
+  ([quartermaster#412](https://github.com/firefly-engineering/quartermaster/issues/412#issuecomment-7926860484)),
+  not re-run on playpen's side. Hosts seen: `oauth2.googleapis.com` and
+  `daily-cloudcode-pa.googleapis.com`.
 
 - **Scratch and proxy entries are an agent's own spellings of `TMPDIR` and `HTTPS_PROXY`**, for an
   agent that reads them in their place, and are written with the same values under the same
@@ -2018,7 +2048,7 @@ Row ids are provisional. The implementation owns the final ids.
 
 **Liveness** is a second suite with the same runner and fixture format. It runs `L-<kind>` per
 kind: launch the real binary confined, exit 0 on a trivial no-network invocation, plus one task
-through the proxy. A kind with no credential route yet (`agy`) runs no task: its second leg is a
+through the proxy. A kind with no credential route (`agy`, whose login playpen does not make) runs no task: its second leg is a
 no-network invocation that must make its state in the agent state directory and nothing in the
 home it was launched from. It **gates only an agent-version or kind-table change**, never a playpen
 change, and it is skipped on hosted CI by policy (`skip.suite.liveness-not-on-ci`).
@@ -2125,6 +2155,13 @@ exactly the information both ledgers exist to carry.
     closing it means predicting those paths in a second place: two counts of one ceiling, where
     the one that does not gate anything is the one that goes stale. It fails in the safe
     direction — `run` refuses, never grants past the ceiling — and `R-ceiling` asserts that half.
+15. **A kind's own login inside the boundary.** For a kind the broker has no phantom path for
+    (`agy`), the login sits in the agent state directory
+    ([ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)). The whole confined tree can read it and send it
+    anywhere; it is the operator's full login, not scoped to the run; and no revoker runs at exit.
+    Left open because the alternative is the agent run unconfined, holding the same login beside
+    everything else in the home. It closes per kind when the broker gains a phantom path
+    ([#189](https://github.com/firefly-engineering/playpen/issues/189) for `agy`).
 
 ---
 
@@ -2137,8 +2174,11 @@ exactly the information both ledgers exist to carry.
 - **Defending against a compromised herdr or buzz binary.** Consumers are trusted to invoke,
   never to decide policy.
 - **Multi-user tenancy** on a single host.
-- **Logging an agent in from inside the sandbox.** This is permanent. The operator logs in
-  natively outside the boundary ([§7.5](#75-subscription-logins)).
+- **Logging an agent in from inside the sandbox**, for every kind the broker has a phantom path
+  for. This is permanent. The operator logs in natively outside the boundary
+  ([§7.5](#75-subscription-logins)). The one exception is per kind and named in the kind table,
+  never asked for by policy: a kind with no phantom path (`agy`) is logged in confined
+  ([§7.3](#73-session-phantom), [ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)).
 - **ACP's client-side execution capabilities.** Stripping them would make playpen a JSON-RPC
   proxy. This is named as residual 1.
 - **Whether reusing a refresh token revokes the whole login.** This matters only to a minter

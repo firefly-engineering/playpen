@@ -145,12 +145,14 @@ pub const KINDS: &[Kind] = &[
         redirect: HOME,
         // antigravity 1.6.0's `agents`, confined, starts no sandbox; its terminal sandbox is
         // opt-in (`--sandbox`, or its own settings), per its help and changelog. A tool call
-        // confined waits for the credential.
+        // confined needs the operator's own login in the agent state directory (ADR 0033).
         suppression: &[],
         // antigravity 1.6.0's `agents`, confined under `--trace-denials`, wrote nothing outside
         // `HOME` and the run scratch.
         scratch: &[],
-        // No route yet: the proxy entries wait for the credential.
+        // No route: the broker has no phantom path for agy
+        // ([#189](https://github.com/firefly-engineering/playpen/issues/189)), so its login is a
+        // real credential inside the boundary (ADR 0033).
         proxy: &[],
         // Confined, `agy agents` made its state under the moved `HOME`'s `.gemini` and reached
         // nothing under the real one.

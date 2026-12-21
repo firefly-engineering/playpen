@@ -200,7 +200,8 @@ field rather than an assumption, so another transport can be added without distu
 The random bearer token that stands in for every real credential inside the boundary — one per
 run, not one per credential, since delivery cannot hand one tool a choice between two. The agent
 presents it; the **proxy** strips it and injects the real secret, which never crosses the
-boundary.
+boundary. The one exception is per **kind**: a kind the broker has no phantom path for keeps its
+own login inside the boundary (`agy` today), named in the kind table and never by policy.
 
 It faces both ways. Inward it contains exfiltration — a secret that is not present cannot leak
 through a log line or a tool call. Outward it authenticates callers of the proxy, which is what
@@ -227,6 +228,9 @@ playpen's only network claim: the *means* of using a credentialed resource stays
 **environment allow-list** never builds the name, and by the **mechanism** for credentials at rest
 (the floor's Keychain denial, ungranted dotfiles). An agent may reach the network directly and
 merely fails to authenticate, because the **session phantom** is the only credential it was given.
+It does not hold for the login of a **kind** the broker has no phantom path for (`agy`), which sits
+in the **agent state directory**: readable by the whole confined tree, not scoped to the run and
+not revoked at exit. The kind table names that exception, and no policy can ask for it.
 
 Covers **credential oracles** as well as secrets. A unix-socket oracle is denied unless it sits under
 a granted writable area — on macOS always, on Linux from Landlock ABI 9; below that it is a **named
@@ -626,7 +630,8 @@ has just declared itself broken, a signal addressed to the whole job reaching th
 which is unclosable rather than unclosed — a receiver learns a signal's sender and never its
 target, so playpen cannot know the agent already has a copy — and the **proxy**'s upstream trust
 store, which the launching environment names and whose provenance is stated outward rather than
-closed, are the thirteen so far.
+closed, `explain`'s budget check passing where `run` refuses, and a **kind**'s own login inside the
+boundary where the broker has no phantom path for it (`agy`), are the fifteen so far.
 
 ## Supervisor
 

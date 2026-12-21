@@ -13,6 +13,11 @@ provider API surface which must not sit in the confinement binary.
 
 **Logging in from inside the sandbox is out of scope**, permanently, not deferred.
 
+_Amended by [ADR 0033](0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md) ([#188](https://github.com/firefly-engineering/playpen/issues/188)): for a kind the broker has **no phantom path** for, the operator logs the agent in
+**confined** (`agy login --no-browser`), and its login stays in the agent state directory.
+Login-from-inside stays out of scope for every other kind. playpen drives no login, captures no
+token and makes no store for it._
+
 ## Why
 
 **The ticket's premise was false, and correcting it removed the feature rather than designing
