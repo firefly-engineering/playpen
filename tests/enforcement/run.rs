@@ -35,9 +35,9 @@ use crate::common::{self, PROBE};
 use crate::row::{
     Action, Bracketed, CANARY, Cause, Checked, Declined, DedicatedFloor, Exchange, Exchanged,
     Expected, Fixture, Host, Invocation, Legs, Listening, Location, OVER_CEILING, Outcome, ROOT,
-    Row, Rung, SH, SHIM, Seen, Services, Signalled, Substitution, Target, Traced, Verdict, applies,
-    judge, judge_bracket, judge_coverage, judge_refusal, judge_request, judge_unexamined,
-    over_ceiling_name,
+    Row, Rung, SH, SHIM, Seen, Services, Signalled, Substitution, Target, Terminal, Traced,
+    Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal, judge_request,
+    judge_unexamined, over_ceiling_name,
 };
 use playpen::refusal::EXIT_REFUSED;
 
@@ -2237,6 +2237,10 @@ enum Running {
         _listener: std::os::unix::net::UnixListener,
         _dir: TempDir,
     },
+    /// The master of a pseudo-terminal; closing it releases the terminal.
+    Terminal {
+        _master: File,
+    },
 }
 
 impl Drop for Running {
@@ -2249,9 +2253,38 @@ impl Drop for Running {
             }
             #[cfg(target_os = "linux")]
             Running::Socket { .. } => {}
-            Running::PathSocket { .. } => {}
+            Running::PathSocket { .. } | Running::Terminal { .. } => {}
         }
     }
+}
+
+/// Allocate a pseudo-terminal outside every boundary, and name its slave as the probe's operand.
+fn foreign_terminal() -> Result<(Running, String), String> {
+    use std::os::fd::FromRawFd;
+
+    let failed = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
+    // SAFETY: posix_openpt has no memory preconditions; the descriptor is owned by `master` below.
+    let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    if fd < 0 {
+        return Err(failed("posix_openpt"));
+    }
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    let master = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: `fd` is an open master; both calls only change its slave's state.
+    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
+        return Err(failed("grantpt"));
+    }
+    // SAFETY: ptsname returns null or a C string valid until the next call, copied out at once.
+    let name = unsafe { libc::ptsname(fd) };
+    if name.is_null() {
+        return Err(failed("ptsname"));
+    }
+    // SAFETY: non-null, so a NUL-terminated string.
+    let slave = unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_str()
+        .map_err(|e| format!("ptsname: {e}"))?
+        .to_owned();
+    Ok((Running::Terminal { _master: master }, slave))
 }
 
 /// Start `signalled` outside every boundary, and name it as the probe's operand.
@@ -2485,6 +2518,12 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
             .iter()
             .map(|service| ["look-up".to_owned(), (*service).to_owned()])
             .collect(),
+        Action::Terminal(Terminal::Allocated) => vec![["pty".to_owned(), "playpen-pty".to_owned()]],
+        Action::Terminal(Terminal::Foreign) => {
+            let (running, slave) = foreign_terminal()?;
+            peer = Some(running);
+            vec![["write".to_owned(), slave]]
+        }
         Action::Signal(signalled) => {
             let (running, pid) = start(signalled)?;
             peer = Some(running);

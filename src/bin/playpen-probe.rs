@@ -44,6 +44,9 @@ enum Action {
     /// Look the Mach service up by name in the bootstrap namespace.
     #[cfg(target_os = "macos")]
     LookUp(String),
+    /// Allocate a pseudo-terminal, have a child write this line through its slave, and read it
+    /// back on the master: ok only if the line arrived.
+    Pty(String),
     /// List the descriptors above stderr held by this process.
     Fds,
     /// Report the identity (device, inode) of descriptors 0, 1 and 2.
@@ -115,7 +118,7 @@ fn waited() -> Vec<libc::c_int> {
 fn main() -> ExitCode {
     let Some(actions) = parse(std::env::args().skip(1)) else {
         eprintln!(
-            "usage: playpen-probe (read <path> | write <path> | list <path> | stat <path> | zone <abbreviation> | read-fd <fd> | look-up <service> (macOS) | request <json> | fds | stdio)... | playpen-probe wait-signal"
+            "usage: playpen-probe (read <path> | write <path> | list <path> | stat <path> | zone <abbreviation> | read-fd <fd> | look-up <service> (macOS) | pty <line> | request <json> | fds | stdio)... | playpen-probe wait-signal"
         );
         return ExitCode::from(2);
     };
@@ -149,6 +152,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Option<Vec<Action>> {
             "read-fd" => Action::ReadFd(args.next()?.parse().ok()?),
             #[cfg(target_os = "macos")]
             "look-up" => Action::LookUp(args.next()?),
+            "pty" => Action::Pty(args.next()?),
             "fds" => Action::Fds,
             "stdio" => Action::Stdio,
             "wait-signal" => Action::WaitSignal,
@@ -203,6 +207,7 @@ fn verdict(action: &Action) -> String {
         Action::ReadFd(fd) => io_verdict(read_fd(*fd)),
         #[cfg(target_os = "macos")]
         Action::LookUp(service) => look_up(service),
+        Action::Pty(line) => io_verdict(pty(line)),
         Action::Fds => {
             let fds: Vec<String> = held_fds().iter().map(|fd| fd.to_string()).collect();
             format!(r#"{{"fds":[{}]}}"#, fds.join(","))
@@ -378,6 +383,57 @@ fn zone(expected: &str) -> std::io::Result<()> {
         false => Err(std::io::Error::other(format!(
             "date +%Z printed {:?}, not {expected:?}",
             printed.trim()
+        ))),
+    }
+}
+
+/// Allocate a pseudo-terminal the way `openpty` does, open its slave, and run a child whose
+/// stdout is that slave. The `line` it writes must come back on the master.
+fn pty(line: &str) -> std::io::Result<()> {
+    use std::ffi::CStr;
+    use std::os::fd::FromRawFd;
+
+    let last = std::io::Error::last_os_error;
+    // SAFETY: posix_openpt has no memory preconditions; the descriptor is owned by `master` below.
+    let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    if fd < 0 {
+        return Err(last());
+    }
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    let mut master = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: `fd` is an open master; both calls only change its slave's state.
+    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
+        return Err(last());
+    }
+    // SAFETY: ptsname returns null or a C string valid until the next call, copied out at once.
+    let name = unsafe { libc::ptsname(fd) };
+    if name.is_null() {
+        return Err(last());
+    }
+    // SAFETY: non-null, so a NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned();
+    let slave = OpenOptions::new().read(true).write(true).open(&name)?;
+    let mut child = Command::new("/bin/echo")
+        .arg(line)
+        .stdin(Stdio::null())
+        .stdout(slave.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("/bin/echo: {status}")));
+    }
+    // The child has exited and its line waits on the master. `slave` is still open, since a
+    // master whose last slave has closed may report EIO instead.
+    let mut read = vec![0u8; line.len() + 64];
+    let n = master.read(&mut read)?;
+    match read[..n].starts_with(line.as_bytes()) {
+        true => Ok(()),
+        false => Err(std::io::Error::other(format!(
+            "the master read {:?}",
+            String::from_utf8_lossy(&read[..n])
         ))),
     }
 }

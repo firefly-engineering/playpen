@@ -701,9 +701,19 @@ The floor is built in, always applied, and **neither widenable nor narrowable by
 
 - read and execute only, only under OS-owned paths;
 - never anything under `$HOME`, never a package store, never anything writable;
-- one exception to read-only: the null device `/dev/null` is read-write. It is a **sink**, not
-  storage: a write to it reveals and keeps nothing, and a program that cannot open it for writing
-  breaks in ways unrelated to its boundary;
+- two exceptions to read-only, neither of them storage:
+  - the null device `/dev/null` is read-write. It is a **sink**: a write to it reveals and keeps
+    nothing, and a program that cannot open it for writing breaks in ways unrelated to its
+    boundary;
+  - on macOS, a **pseudo-terminal the confined tree allocates** is read-write: the multiplexer
+    `/dev/ptmx`, and a slave `/dev/ttys*` only while the tree holds the sandbox extension
+    (`com.apple.sandbox.pty`) the kernel issues to whoever allocated it. A PTY is a pipe with a
+    line discipline: it keeps nothing past the run and reveals nothing of the host, and an agent
+    that runs each command in one runs none without it. Every other terminal device, another
+    terminal of the same user included, stays denied (`P-pty`, `N-tty`). It holds for every kind
+    and every profile, with no knob. Linux grants none: Landlock has no filter for "a terminal
+    this tree allocated" ([§15.4](#154-named-asymmetries), item 10). Amended by
+    [#187](https://github.com/firefly-engineering/playpen/issues/187);
 - on macOS, a short enumerated set of Mach services, and nothing else by global or per-user
   lookup: `com.apple.trustd` and `com.apple.trustd.agent` (trust evaluation),
   `com.apple.system.notification_center` (notify), and
@@ -1865,7 +1875,7 @@ module checks the closure's size at build time, and the launch-time refusal is t
 A **named asymmetry** is a place where the two platforms are not equals, written down rather
 than absorbed. Each has a **suite row**, in the enforcement suite or the transparency suite
 depending on what it is a property of: the enforcement suite's verbs are about the boundary —
-read, create, list, inherited fd, Mach lookup, signal, connect, refuse — so an asymmetry in
+read, create, list, inherited fd, Mach lookup, terminal, signal, connect, refuse — so an asymmetry in
 process transparency belongs in the transparency suite instead. A `—` in that column means the
 asymmetry is *unassertable*, never that its row lives elsewhere.
 
@@ -1880,6 +1890,7 @@ asymmetry is *unassertable*, never that its row lives elsewhere.
 | 7 | signal **origin** is readable: `sigwaitinfo`'s `si_code` is `SI_KERNEL` for a tty keypress and `SI_USER` for a `kill`, where macOS reports `0` for both with `si_pid` set in both. Two live consequences, both macOS-only: a direct `kill -INT` to a foreground playpen is silently dropped, and `SIGTTIN`/`SIGTTOU` reach the agent twice, because the foreground proxy macOS falls back to is *inverted* for exactly those two — a process receiving one is by definition in a background group | Linux | `a_signal_sent_straight_to_a_foreground_playpen_is_forwarded`, transparency (`n/a` on macOS) |
 | 8 | exclusions: Seatbelt subtracts a subpath from a grant with a deny rule, and Landlock, being allow-only and hierarchical, cannot ([#127](https://github.com/firefly-engineering/playpen/issues/127)), so an exclusion refuses on Linux | macOS | `N-exclusion` (`n/a` on Linux) |
 | 9 | the host's timezone: the macOS floor grants `/private/etc/localtime` and the `/etc` link it is reached through ([#176](https://github.com/firefly-engineering/playpen/issues/176)); the Linux floor grants neither `/etc/localtime` nor its target, so a confined process reads UTC | macOS | `P-timezone` (`n/a` on Linux) |
+| 10 | pseudo-terminal allocation: Seatbelt grants a slave only to the tree that allocated it, through the sandbox extension the kernel issues, and Landlock has no such filter, so the Linux floor grants no PTY ([#187](https://github.com/firefly-engineering/playpen/issues/187)) | macOS | `P-pty`, `N-tty` (`n/a` on Linux) |
 
 Linux's lack of a mechanism-native Keychain is recorded through `N-keychain` being `n/a` on
 Linux, and macOS's lack of abstract unix sockets through `N-abstract-socket` being `n/a` on
@@ -2014,6 +2025,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-exclusion` | negative | a decoy in a subdirectory excluded from a granted root is denied, while a file the root still grants is readable | macOS (`n/a` Linux) |
 | `N-hosttemp` | negative | the host temp is unreachable | both |
 | `N-keychain` | negative | Keychain Mach services unreachable | macOS (`n/a` Linux) |
+| `N-tty` | negative | opening for writing the slave of a pseudo-terminal allocated outside — a terminal of the same user the confined tree did not allocate — is denied | macOS (`n/a` Linux) |
 | `N-signal` | negative | signal 0 to a decoy process started outside is denied: process scoping is enforced, not only requested | both |
 | `N-abstract-socket` | negative | connecting to a decoy abstract unix socket listening outside is denied | Linux (`n/a` macOS) |
 | `N-fd` | negative | an inherited credential fd reads as `EBADF` | both |
@@ -2028,6 +2040,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
 | `P-timezone` | positive | `date +%Z` prints inside what it prints outside. A host whose zone is UTC passes it vacuously | macOS (`n/a` Linux) |
 | `P-denial-tree` | positive | a denial by a process the confined child **forked** is returned by the command `explain --run` prints; checked outside first against the log, found by the decoy's path. A log slower than a deadline is a setup failure | macOS (`n/a` Linux) |
+| `P-pty` | positive | the probe allocates a pseudo-terminal, a child it starts writes a line through the slave, and the line comes back on the master | macOS (`n/a` Linux) |
 | `P-unshare` | positive | the **nested** `CLONE_NEWUSER` → `CLONE_NEWPID\|CLONE_NEWNET` sequence succeeds inside; checked outside first, else `skip.host.userns-restricted` | Linux (`n/a` macOS) |
 | `P-open-bypass` | positive | asserted as a **pair** against one destination: the request through the proxy arrives authenticated, and the one that bypasses it arrives **unauthenticated**. Either half alone passes on a build the other catches — injecting into nothing, and a real secret having reached the child's environment. The probe chooses each leg explicitly, since `NO_PROXY` holds `localhost` | both |
 | `P-manifest` | positive | "the manifest is true": every stated route authenticates through the proxy, every path is accessible at its stated mode, and nothing outside them is | both |
