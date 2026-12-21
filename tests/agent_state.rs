@@ -390,3 +390,112 @@ fn the_config_root_is_reached_from_home_inside_the_state_directory() {
         "the agent cannot write its config root"
     );
 }
+
+/// A real `~/.gemini` holding `GEMINI.md` and `AGENTS.md`, and a policy whose profile `p` shares
+/// `share` as `agy`. Returns the home and the policy.
+fn agy_with_share(fx: &Fixture, share: Value) -> (TempDir, PathBuf) {
+    let home = TempDir::new().expect("home");
+    let agent_home = home.path().join(".gemini");
+    std::fs::create_dir(&agent_home).expect("mkdir");
+    std::fs::write(agent_home.join("GEMINI.md"), "the operator's rules\n").expect("seed");
+    std::fs::write(
+        agent_home.join("AGENTS.md"),
+        "more of the operator's rules\n",
+    )
+    .expect("seed");
+    let policy = fx.policy_named(
+        "agy.json",
+        &json!({
+            "version": 1,
+            "workspaces": {"w": {"roots": [{"path": fx.root(), "mode": "readwrite"}]}},
+            "profiles": {"p": {
+                "workspaces": ["w"],
+                "toolchain": [],
+                "agent_state": {"agy": {"share": share}},
+            }},
+        }),
+    );
+    (home, policy)
+}
+
+/// antigravity has no private redirect, so its kind moves `HOME` to the agent state directory
+/// ([ADR 0031]). Its agent home is then `.gemini` under the moved one: the adapter renders there,
+/// a share entry is linked there, and the real `~/.gemini` is still never granted.
+///
+/// [ADR 0031]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0031-a-kind-with-no-private-redirect-moves-home.md
+#[test]
+fn a_kind_that_moves_home_keeps_its_agent_home_under_the_moved_one() {
+    let fx = Fixture::new();
+    let (home, policy) = agy_with_share(&fx, json!(["GEMINI.md"]));
+    let mut command = run(&fx, &policy, "p", "agy", &[&os_bin("env")]);
+    command.env("HOME", home.path());
+    let output = command.output().expect("playpen");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    let moved = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("HOME="))
+        .map(PathBuf::from)
+        .expect("HOME is in the child's environment");
+    assert_eq!(
+        moved,
+        fx.state_home()
+            .canonicalize()
+            .expect("canonical")
+            .join("playpen/agents/p/agy")
+    );
+    let record = fx.record(&fx.run_ids().pop().expect("a run"));
+    let stated = record["env"]
+        .as_array()
+        .and_then(|env| env.iter().find(|var| var["name"] == "HOME"))
+        .expect("the record states HOME");
+    assert_eq!(stated["from"], "kind:agy");
+    let real = home
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join(".gemini");
+    assert!(moved.join(".gemini/AGENTS.md").is_file(), "not rendered");
+    assert_eq!(
+        std::fs::read_link(moved.join(".gemini/GEMINI.md")).expect("the link"),
+        real.join("GEMINI.md")
+    );
+    let probe = fx.probe();
+    let unshared = real.join("AGENTS.md");
+    let mut inside = run(
+        &fx,
+        &policy,
+        "p",
+        "agy",
+        &[probe.to_str().unwrap(), "read", unshared.to_str().unwrap()],
+    );
+    inside.env("HOME", home.path());
+    assert_denied(&common::verdict(inside.output().expect("playpen")));
+}
+
+/// antigravity's include reaches only files under the rule's own directory, so sharing the entry
+/// point the adapter owns cannot be composed by reference: `check` refuses it.
+#[test]
+fn sharing_the_entry_point_of_a_kind_that_cannot_import_collides() {
+    let fx = Fixture::new();
+    let (_home, policy) = agy_with_share(&fx, json!(["AGENTS.md"]));
+    let output = fx
+        .playpen(&[
+            "check",
+            "--no-filesystem",
+            "--policy",
+            policy.to_str().unwrap(),
+        ])
+        .output()
+        .expect("playpen check");
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("playpen: refusal.state.collision: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("profile:p.agent_state.agy.share[0]"),
+        "{stderr}"
+    );
+}

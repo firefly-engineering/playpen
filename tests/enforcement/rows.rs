@@ -159,6 +159,17 @@ profiles:
   p: { workspaces: [w], toolchain: [], env: { set: { TMPDIR: /tmp } } }
 ";
 
+/// A share entry naming the instruction entry point of a kind that cannot import: antigravity's
+/// include reaches only files under the rule's own directory
+/// ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
+const SHARED_ENTRY_POINT: &str = "\
+version: 1
+workspaces:
+  w: { roots: [{ path: \"{root}\", mode: read }] }
+profiles:
+  p: { workspaces: [w], toolchain: [], agent_state: { agy: { share: [AGENTS.md] } } }
+";
+
 /// One name both passed through and set by the one profile.
 const TWO_AUTHORS: &str = "\
 version: 1
@@ -862,6 +873,12 @@ pub const ROWS: &[Row] = &[
         Invocation::Policy(RESERVED_NAME),
         Code::EnvReserved,
         &[Decision::Adr(12), Decision::Adr(16), Decision::Issue(69)],
+    ),
+    refused(
+        "R-state-collision",
+        Invocation::Policy(SHARED_ENTRY_POINT),
+        Code::StateCollision,
+        &[Decision::Adr(16), Decision::Adr(21), Decision::Issue(177)],
     ),
     refused(
         "R-env-duplicate",

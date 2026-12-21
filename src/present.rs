@@ -66,10 +66,13 @@ pub fn render(
     render_network(manifest, &mut text);
     render_failure(manifest, &mut text);
     for import in imports {
-        let _ = writeln!(text, "\n{}{}", presentation.import, import.display());
+        // A kind with no import mechanism never reaches here: the collision refuses at step 5.
+        if let Some(prefix) = presentation.import {
+            let _ = writeln!(text, "\n{prefix}{}", import.display());
+        }
     }
     Some(Rendered {
-        at: agent_state.join(presentation.entry_point),
+        at: kind.agent_dir(agent_state).join(presentation.entry_point),
         text,
     })
 }
@@ -382,25 +385,33 @@ mod tests {
         assert_eq!(left, ["CLAUDE.md"]);
     }
 
-    /// Every kind in the table imports, so a shared entry point is composed into the rendered one
-    /// by the kind's own import line, and no kind has a collision left to refuse
-    /// ([#158](https://github.com/firefly-engineering/playpen/issues/158)).
+    /// A kind that imports composes a shared entry point into the rendered one by its own import
+    /// line; a kind that cannot never gets one here, because sharing its entry point refused
+    /// first. Either way the file is rendered where the kind keeps its agent home.
     #[test]
-    fn every_kind_composes_a_shared_entry_point_by_import() {
+    fn a_kind_that_imports_composes_a_shared_entry_point_by_import() {
         let dir = tempfile::TempDir::new().expect("dir");
         let shared = PathBuf::from("/home/operator/shared/instructions.md");
         for kind in crate::kind::KINDS {
             let presentation = kind.presentation.as_ref().expect("an entry point");
             let rendered = render(&full(), kind, dir.path(), std::slice::from_ref(&shared))
                 .expect("an entry point");
-            assert_eq!(rendered.at, dir.path().join(presentation.entry_point));
-            let import = format!("{}{}", presentation.import, shared.display());
             assert_eq!(
-                rendered.text.lines().last(),
-                Some(import.as_str()),
-                "{}",
-                kind.name
+                rendered.at,
+                kind.agent_dir(dir.path()).join(presentation.entry_point)
             );
+            let last = rendered.text.lines().last().expect("a line");
+            match presentation.import {
+                Some(prefix) => {
+                    assert_eq!(
+                        last,
+                        format!("{prefix}{}", shared.display()),
+                        "{}",
+                        kind.name
+                    );
+                }
+                None => assert!(!rendered.text.contains("/home/operator"), "{}", kind.name),
+            }
         }
     }
 

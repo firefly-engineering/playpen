@@ -335,7 +335,7 @@ Each **profile** has its own **agent state directory** for each kind
 ([ADR 0021](adr/0021-agent-state-belongs-to-the-profile.md)). playpen owns it and creates it under
 its state directory on first use, and never removes it. The agent is pointed at it by the kind's
 private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its binary has none
-([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The real `~/.claude` or `~/.omp` is never granted.
+([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The real `~/.claude`, `~/.omp` or `~/.gemini` is never granted.
 
 - **Keyed by profile × kind, never by workspace.** The directory holds transcripts, history and
   memory, which contain whatever the writing run could read. Only runs whose reach is that
@@ -345,12 +345,14 @@ private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its b
 - **Shared** by every run of the profile, concurrently. The directory is the agent's, and the
   agent handles its own concurrency (ADR 0010's cache case). There is no `concurrency` field.
 - **Share list.** Entries named in `profiles.<p>.agent_state.<kind>.share` are made visible
-  read-only inside the directory. The list is default-deny: empty unless entries are named.
+  read-only inside the directory. The list is default-deny: empty unless entries are named. For a
+  kind that moves `HOME`, they are made visible where it looks for its agent home: under the
+  moved `HOME`, at the agent home's place (`.gemini` for `agy`).
 - **The presentation adapter owns the kind's instruction entry point** ([§13.3](#133-presentation)).
   A share entry naming that same file is **composed by reference**: the rendered file ends with
-  the kind's import line pointing at the real file, which is granted read-only. Every kind in the
-  table imports ([§12](#12-the-kind-table)); a kind added without an import mechanism brings back a
-  refusal for this collision, with a row that produces it.
+  the kind's import line pointing at the real file, which is granted read-only. For a kind with
+  no import mechanism, the collision is `refusal.state.collision`. `agy` is such a kind
+  ([§12](#12-the-kind-table)).
 
 The cost is stated: a first launch under a new profile has no MCP auth and no history.
 
@@ -1262,19 +1264,34 @@ names **`HOME`** as its redirect, as a last resort: the binary is measured to ha
 row says so ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The child's `HOME` is then the
 agent state directory, for every tool in the run. Such a kind never gets an `XDG_CONFIG_HOME`
 exception: XDG would redirect `git`, `gh` and every other XDG-aware tool too, and only in part,
-where `HOME` moves each of them whole. No kind in the table below redirects through `HOME` yet
+where `HOME` moves each of them whole. `agy` is the one kind that redirects through `HOME`
 ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
 
-| | `claude` | `omp` |
-|---|---|---|
-| State-dir redirect | `CLAUDE_CONFIG_DIR` | `PI_CODING_AGENT_DIR` |
-| Agent home (where a share entry resolves) | `~/.claude` | `~/.omp/agent` |
-| Suppression table | `CLAUDE_CODE_SANDBOXED=1` | — |
-| Scratch entries | `CLAUDE_CODE_TMPDIR` | — |
-| Proxy entries | — | `PI_PROXY` |
-| Config-root entry | — | `PI_CONFIG_DIR` |
-| Presentation adapter | renders the manifest into `CLAUDE.md` in the agent state directory; imports with `@<path>` | same, into `AGENTS.md`; imports with `@<path>` |
-| Liveness invocation | trivial no-network invocation, plus one task through the proxy | same |
+| | `claude` | `omp` | `agy` |
+|---|---|---|---|
+| State-dir redirect | `CLAUDE_CONFIG_DIR` | `PI_CODING_AGENT_DIR` | `HOME` |
+| Agent home (where a share entry resolves) | `~/.claude` | `~/.omp/agent` | `~/.gemini` |
+| Suppression table | `CLAUDE_CODE_SANDBOXED=1` | — | — |
+| Scratch entries | `CLAUDE_CODE_TMPDIR` | — | — |
+| Proxy entries | — | `PI_PROXY` | — (no route yet) |
+| Config-root entry | — | `PI_CONFIG_DIR` | — |
+| Presentation adapter | renders the manifest into `CLAUDE.md` in the agent state directory; imports with `@<path>` | same, into `AGENTS.md`; imports with `@<path>` | same, into `.gemini/AGENTS.md`; no import, so sharing `AGENTS.md` is `refusal.state.collision` |
+| Liveness invocation | trivial no-network invocation, plus one task through the proxy | same | trivial no-network invocation (`agy agents`); the task waits for the credential |
+
+- **`agy` is antigravity 1.6.0, measured confined on macOS 27**
+  ([#177](https://github.com/firefly-engineering/playpen/issues/177)). It has no private
+  redirect: four `ANTIGRAVITY_*_DIR` variables named in the binary move nothing, so `HOME` is its
+  redirect ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). Its agent home is
+  then `.gemini` under the moved `HOME`, where the share list is linked and the adapter renders.
+  `agy agents` confined exits 0 and makes `.gemini/config` and `.gemini/antigravity-cli` there;
+  `--trace-denials` shows no access under the real `~/.gemini` and no denied write outside the run
+  scratch, so it needs no scratch entry. The no-network invocation starts no sandbox of its own;
+  its terminal sandbox is opt-in, through `--sandbox` or its own settings, per its help and
+  changelog. A tool call confined, which needs the credential, is not yet observed. It loads `~/.gemini/AGENTS.md` and
+  `~/.gemini/GEMINI.md` both as global rules, so the adapter takes `AGENTS.md` and an operator's
+  `GEMINI.md` is linked beside it. Its `@[label](path)` include reaches only files under the
+  rule's own directory: an absolute path, a `../` path and a symlink out are left unexpanded. A
+  confined `agy` is signed out: it has no credential route yet.
 
 - **Scratch and proxy entries are an agent's own spellings of `TMPDIR` and `HTTPS_PROXY`**, for an
   agent that reads them in their place, and are written with the same values under the same
@@ -1358,9 +1375,10 @@ where `HOME` moves each of them whole. No kind in the table below redirects thro
 
 The kind's **presentation adapter** renders the manifest into the idiom that kind reads: the
 kind's instruction entry point in the profile's agent state directory (for `claude`,
-`$CLAUDE_CONFIG_DIR/CLAUDE.md`; for `omp`, `$PI_CODING_AGENT_DIR/AGENTS.md`). Both kinds follow
-an absolute `@<path>` import from it, which the liveness suite confirms
-([§20](#20-handed-off-questions)).
+`$CLAUDE_CONFIG_DIR/CLAUDE.md`; for `omp`, `$PI_CODING_AGENT_DIR/AGENTS.md`; for `agy`,
+`$HOME/.gemini/AGENTS.md` under the moved `HOME`). `claude` and `omp` follow an absolute
+`@<path>` import from it, which the liveness suite confirms
+([§20](#20-handed-off-questions)); `agy` has no import that reaches outside its directory.
 
 - That directory is shared by every run of the profile, so the rendered file states **only facts
   stable across those runs**: workspaces, roots and modes, persistent areas, credential routes and
@@ -1369,7 +1387,8 @@ an absolute `@<path>` import from it, which the liveness suite confirms
 - It is written to a temporary file and **renamed into place** on every launch. A policy edit made
   during a live run shows up in that run's rendered file at the next launch; `$PLAYPEN_MANIFEST`
   stays true for each run ([ADR 0021](adr/0021-agent-state-belongs-to-the-profile.md)).
-- A share entry naming the entry point is composed by reference ([§5.6](#56-agent-state-directory)).
+- A share entry naming the entry point is composed by reference, or refused for a kind with no
+  import mechanism ([§5.6](#56-agent-state-directory)).
 
 It may state facts about the boundary
 playpen built. It may **never** state what the agent should do about them. It is generated from
@@ -1906,7 +1925,9 @@ Row ids are provisional. The implementation owns the final ids.
 
 **Liveness** is a second suite with the same runner and fixture format. It runs `L-<kind>` per
 kind: launch the real binary confined, exit 0 on a trivial no-network invocation, plus one task
-through the proxy. It **gates only an agent-version or kind-table change**, never a playpen
+through the proxy. A kind with no credential route yet (`agy`) runs no task: its second leg is a
+no-network invocation that must make its state in the agent state directory and nothing in the
+home it was launched from. It **gates only an agent-version or kind-table change**, never a playpen
 change, and it is skipped on hosted CI by policy (`skip.suite.liveness-not-on-ci`).
 
 The task is one model turn on a profile route for `api.anthropic.com`, minted by
@@ -2090,8 +2111,13 @@ establish during implementation. The wayfinding map closed with them handed off 
   it has an import mechanism, `@<path>` at the start of a line or after whitespace, absolute paths
   included. Established the same way
   ([#107](https://github.com/firefly-engineering/playpen/issues/107)). So its share-list collision
-  composes, and neither kind could produce `refusal.state.collision`, which is retired
+  composes, and neither kind could produce `refusal.state.collision`, which was retired
   ([#158](https://github.com/firefly-engineering/playpen/issues/158)).
+- `agy` (antigravity 1.6.0, 2026-12-21) loads `~/.gemini/AGENTS.md` as a global rule, and its
+  `@[label](path)` include reaches only files under the rule's own directory. Established signed
+  in, outside playpen, with a nonce reached only through the include
+  ([#177](https://github.com/firefly-engineering/playpen/issues/177)). So `agy` produces
+  `refusal.state.collision`, which is back.
 
 **In the nono fork** ([ADR 0022](adr/0022-playpen-pins-a-maintained-fork-of-nono.md)):
 
@@ -2166,6 +2192,7 @@ for a refusal no row can reach, and is named, entry by entry, in its unprovoked 
 | `refusal.state.reachable` † | existence | a granted path reaches playpen's state directory, in either containment direction, naming both paths and the mode. Checked per grant rather than per declaring construct, so it covers the floor and brought roots today and toolchain roots and exclusions as those arrive; exempt are only subtrees playpen *derived from* that directory ([ADR 0027](adr/0027-the-state-directory-is-unreachable-by-refusal-because-a-carve-out-is-not-portable.md)) |
 | `refusal.cwd.ungranted` | existence | the CWD is not inside a granted root |
 | `refusal.area.busy` † | launch | an `exclusive` area is held; names the holding run id |
+| `refusal.state.collision` | coherence | a share entry names the kind's instruction entry point and the kind has no import mechanism (`agy`) |
 | `refusal.state.io` | launch | playpen cannot create its own state: run scratch, an area, the manifest, the record or the lock file. Also when the host names **no** state directory, which `explain` needs to derive provisioned paths from ([§14.2](#142-playpen-explain)) — not knowing where state goes is a case of not being able to make it |
 | `refusal.process.fork` † | launch | the supervisor could not fork the child |
 
@@ -2227,8 +2254,9 @@ and no catch-all backend code: a backend failure that maps to no listed code is 
 `refusal.workspace.worktree-on-read-root` was retired by
 [#74](https://github.com/firefly-engineering/playpen/issues/74): nothing in a workspace can say that an
 area is a worktree, so nothing could produce it. `refusal.state.collision` was retired by
-[#158](https://github.com/firefly-engineering/playpen/issues/158): every kind in the table imports,
-so a share entry naming a kind's entry point always composes by reference. `refusal.process.wait` was
+[#158](https://github.com/firefly-engineering/playpen/issues/158) while every kind in the table
+imported, and brought back by [#177](https://github.com/firefly-engineering/playpen/issues/177)
+with `agy`, which does not. `refusal.process.wait` was
 retired by [#157](https://github.com/firefly-engineering/playpen/issues/157): a failed wait for the
 floor self-test's canary is the same defect as a failed wait for the agent, so it is
 `bug.status.*` ([ADR 0024](adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md)).

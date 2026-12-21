@@ -78,6 +78,8 @@ collision is a refusal, `refusal.state.collision`, never a merge.
 - **New code.** `refusal.state.collision`. Retired by
   [#158](https://github.com/firefly-engineering/playpen/issues/158): both kinds import, so nothing
   could produce it. A kind added without an import mechanism brings it back with a producing row.
+  `agy` brought it back ([#177](https://github.com/firefly-engineering/playpen/issues/177)): its
+  include reaches only files under the rule's own directory.
 - **Implementation-time checks**, covered by the liveness probe: that `claude` loads
   `$CLAUDE_CONFIG_DIR/CLAUDE.md` and follows an absolute `@` import, and which entry point `omp`
   reads.

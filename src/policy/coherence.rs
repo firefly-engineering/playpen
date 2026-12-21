@@ -9,7 +9,7 @@
 //! [spec §10.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#105-validation-tiers
 
 use super::syntax::written_at;
-use super::{AreaRef, Loaded, SetValue};
+use super::{AreaRef, Loaded, Profile, SetValue};
 use crate::code::Code;
 use crate::environment;
 use crate::refusal::Refusal;
@@ -30,6 +30,7 @@ const CHECKS: &[Check] = &[
     routes_are_unambiguous,
     endpoint_sets_are_declared,
     endpoint_sets_are_satisfiable,
+    shared_entry_points_can_be_imported,
 ];
 
 /// Run the coherence tier over `loaded`.
@@ -167,6 +168,106 @@ fn env_is_not_reserved(loaded: &Loaded) -> Result<(), Refusal> {
         };
         if let Some(author) = by_playpen_of(var).or_else(delivered) {
             return collision(var, &from, &author);
+        }
+    }
+    Ok(())
+}
+
+/// No entry of profile `name`, `selected` from `loaded`, writes `HOME` in a run of a kind that
+/// redirects through it (`refusal.env.reserved`). The one reserved name that is not reserved in
+/// every run: a policy may set `HOME`, and the kind is known only at launch, so this runs there
+/// and `playpen check` passes the same policy ([ADR 0031]).
+///
+/// [ADR 0031]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0031-a-kind-with-no-private-redirect-moves-home.md
+pub fn home_is_not_authored(
+    loaded: &Loaded,
+    name: &str,
+    selected: &Profile,
+    kind: &crate::kind::Kind,
+) -> Result<(), Refusal> {
+    let Loaded { path, policy } = loaded;
+    if kind.redirect != crate::kind::HOME {
+        return Ok(());
+    }
+    let allow = selected
+        .env
+        .allow
+        .iter()
+        .enumerate()
+        .map(|(i, var)| (var.as_str(), format!("profile:{name}.env.allow[{i}]")));
+    let set = selected
+        .env
+        .set
+        .keys()
+        .map(|var| (var.as_str(), format!("profile:{name}.env.set.{var}")));
+    let carried = selected.env.fragments.iter().flat_map(|fragment| {
+        policy
+            .fragments
+            .env
+            .get(fragment)
+            .into_iter()
+            .flatten()
+            .map(move |var| (var.as_str(), format!("fragment:{fragment}")))
+    });
+    let delivered = crate::minter::attached(policy, name, selected)
+        .into_iter()
+        .map(|(from, route, _)| (route.delivery.env.as_str(), format!("{from}.delivery.env")));
+    match allow
+        .chain(set)
+        .chain(carried)
+        .chain(delivered)
+        .find(|(var, _)| *var == crate::kind::HOME)
+    {
+        Some((var, from)) => Err(Refusal::new(
+            Code::EnvReserved,
+            format!(
+                "{}: {from} names {var:?}, which is reserved for {}'s state-dir redirect in a run \
+                 of it: one name has one author",
+                path.display(),
+                kind.from(),
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A share entry naming a kind's instruction entry point is composed by reference, so the kind
+/// must have an import mechanism (`refusal.state.collision`): the presentation adapter owns that
+/// file, and playpen will not drop the rendered file to make room for a copy of someone else's
+/// ([spec §5.6]).
+///
+/// Decidable from the policy alone — the share list is keyed by kind name, and the kind table is
+/// compiled in — so it belongs here, and holds every profile to the rule rather than only the one
+/// a launch selects.
+///
+/// [spec §5.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#56-agent-state-directory
+fn shared_entry_points_can_be_imported(loaded: &Loaded) -> Result<(), Refusal> {
+    let Loaded { path, policy } = loaded;
+    for (profile, selected) in &policy.profiles {
+        for (name, state) in &selected.agent_state {
+            // A kind this playpen does not know has no entry point to collide with; the
+            // invocation that states it refuses as `refusal.kind.unknown` of its own accord.
+            let Some(presentation) = crate::kind::get(name).and_then(|k| k.presentation.as_ref())
+            else {
+                continue;
+            };
+            let Some(i) = state
+                .share
+                .iter()
+                .position(|entry| presentation.collides_with(entry))
+            else {
+                continue;
+            };
+            return Err(Refusal::new(
+                Code::StateCollision,
+                format!(
+                    "{}: profile:{profile}.agent_state.{name}.share[{i}] is {:?}, the instruction \
+                     entry point of kind {name:?}, which has no import mechanism, so it cannot be \
+                     composed by reference",
+                    path.display(),
+                    presentation.entry_point,
+                ),
+            ));
         }
     }
     Ok(())
