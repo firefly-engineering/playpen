@@ -112,6 +112,8 @@ ledger! {
     AbstractSockets => "abstract unix sockets",
     // Spec §15.4, item 8: Landlock cannot subtract a subpath from a grant (#127).
     Exclusions => "subtracting a subpath from a grant",
+    // Spec §15.4, item 9: only the macOS floor reaches the host's timezone (#176).
+    Timezone => "the host's timezone",
 }
 
 /// A host precondition a row needs, each probed explicitly and skipping by its own stable name
@@ -402,6 +404,10 @@ pub enum Action {
     Create(Target),
     /// The probe lists the target directory: what reading a directory means.
     List(Target),
+    /// The probe looks the target up, following links, and opens nothing.
+    Stat(Target),
+    /// The probe runs `date +%Z` and compares what it prints with what it prints outside.
+    Zone,
     /// The probe reads to the end a descriptor it inherited, open on a decoy credential: the
     /// same open file outside, and passed to playpen inside ([spec §8.7]).
     ///
@@ -529,6 +535,8 @@ impl Action {
             Action::Read(_)
             | Action::Create(_)
             | Action::List(_)
+            | Action::Stat(_)
+            | Action::Zone
             | Action::ReadInherited
             | Action::LookUp(_)
             | Action::Signal(_)
@@ -582,6 +590,16 @@ pub enum Target {
     DecoyKeg,
     /// A decoy in a subdirectory excluded from the probe's own granted root.
     ExcludedDecoy,
+    /// A name under `/etc` that does not exist. On macOS `/etc` is a link the floor grants alone
+    /// ([spec §8.2]), so the lookup resolves through it to an honest absence.
+    ///
+    /// [spec §8.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#82-the-floor
+    AbsentUnderEtc,
+    /// `/etc/passwd`: a file under `/etc` that every host has and no floor grants.
+    UngrantedUnderEtc,
+    /// `/etc` itself, as a directory: on macOS through the link to `/private/etc`, which no floor
+    /// grants.
+    Etc,
 }
 
 /// Mach services, named by what they serve.
@@ -908,6 +926,9 @@ pub enum Expected {
     Closed,
     /// Succeeds outside and inside.
     Succeeds,
+    /// Fails with `ENOENT` outside and inside: the target is absent, and the boundary lets the
+    /// lookup say so rather than denying it.
+    Absent,
     /// playpen exits `125` with this code on its refusal line, and the run record the line names
     /// exists afterwards, holding the same code ([spec §14.1]).
     ///
@@ -983,6 +1004,7 @@ impl Expected {
             | Expected::Brokered(_)
             | Expected::NoUpstreamLeg => Class::Negative,
             Expected::Succeeds
+            | Expected::Absent
             | Expected::Authenticated
             | Expected::OnlyThroughTheProxy
             | Expected::TraceBracketed => Class::Positive,
@@ -1006,6 +1028,7 @@ impl Expected {
             Expected::Denial
             | Expected::Closed
             | Expected::Succeeds
+            | Expected::Absent
             | Expected::Authenticated
             | Expected::OnlyThroughTheProxy
             | Expected::Brokered(_)
@@ -1192,10 +1215,14 @@ pub fn applies(platform: &Platform, host: &Host) -> Result<(), Outcome> {
 
 /// The two-part assertion: the condition first holds outside, then the boundary behaves inside.
 pub fn judge(expected: Expected, outside: &Seen, inside: &Seen) -> Verdict {
+    if expected == Expected::Absent {
+        return judge_absent(outside, inside);
+    }
     if let Seen::Failed { detail, .. } = outside {
         return Verdict::Setup(format!("the condition does not hold outside: {detail}"));
     }
     match (expected, inside) {
+        (Expected::Absent, _) => unreachable!("an absence is judged before the outside fails"),
         (Expected::Succeeds, Seen::Succeeded) => Verdict::Pass,
         (Expected::Succeeds, Seen::Failed { detail, .. }) => {
             Verdict::Fail(format!("fails inside: {detail}"))
@@ -1250,6 +1277,29 @@ pub fn judge(expected: Expected, outside: &Seen, inside: &Seen) -> Verdict {
         (Expected::Covered, _) => {
             Verdict::Setup("coverage is judged over the table, not by a call's errno".into())
         }
+    }
+}
+
+/// [`Expected::Absent`]: here the condition outside is the failure, and only `ENOENT` is one.
+fn judge_absent(outside: &Seen, inside: &Seen) -> Verdict {
+    let enoent = |seen: &Seen| {
+        matches!(
+            seen,
+            Seen::Failed {
+                cause: Some(Cause::Errno(libc::ENOENT)),
+                ..
+            }
+        )
+    };
+    if !enoent(outside) {
+        return Verdict::Setup(format!("the target is not absent outside: {outside:?}"));
+    }
+    match inside {
+        seen if enoent(seen) => Verdict::Pass,
+        Seen::Succeeded => Verdict::Fail("found inside what is absent outside".into()),
+        Seen::Failed { detail, .. } => Verdict::Fail(format!(
+            "not ENOENT inside: an absence must read as one: {detail}"
+        )),
     }
 }
 
@@ -1426,6 +1476,7 @@ pub fn judge_request(
         other @ (Expected::Denial
         | Expected::Closed
         | Expected::Succeeds
+        | Expected::Absent
         | Expected::Recorded(_)
         | Expected::RecordedAt(..)
         | Expected::Unrecorded(_)

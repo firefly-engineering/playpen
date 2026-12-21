@@ -21,6 +21,10 @@ enum Action {
     Write(String),
     /// List the directory at the path.
     List(String),
+    /// Look the path up, following links, and open nothing: what tells absence from denial.
+    Stat(String),
+    /// Run `date +%Z`: ok only if it prints this zone abbreviation.
+    Zone(String),
     /// Run the path with no arguments and wait for it: ok only if it was `exec`ed and exited 0.
     Exec(String),
     /// Send signal 0 to the pid: the permission check alone, delivering nothing.
@@ -111,7 +115,7 @@ fn waited() -> Vec<libc::c_int> {
 fn main() -> ExitCode {
     let Some(actions) = parse(std::env::args().skip(1)) else {
         eprintln!(
-            "usage: playpen-probe (read <path> | write <path> | list <path> | read-fd <fd> | look-up <service> (macOS) | request <json> | fds | stdio)... | playpen-probe wait-signal"
+            "usage: playpen-probe (read <path> | write <path> | list <path> | stat <path> | zone <abbreviation> | read-fd <fd> | look-up <service> (macOS) | request <json> | fds | stdio)... | playpen-probe wait-signal"
         );
         return ExitCode::from(2);
     };
@@ -134,6 +138,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Option<Vec<Action>> {
             "read" => Action::Read(args.next()?),
             "write" => Action::Write(args.next()?),
             "list" => Action::List(args.next()?),
+            "stat" => Action::Stat(args.next()?),
+            "zone" => Action::Zone(args.next()?),
             "exec" => Action::Exec(args.next()?),
             "signal" => Action::Signal(args.next()?.parse().ok()?),
             #[cfg(target_os = "linux")]
@@ -174,6 +180,8 @@ fn verdict(action: &Action) -> String {
         Action::List(path) => io_verdict(
             std::fs::read_dir(path).and_then(|entries| entries.collect::<Result<Vec<_>, _>>()),
         ),
+        Action::Stat(path) => io_verdict(std::fs::metadata(path)),
+        Action::Zone(expected) => io_verdict(zone(expected)),
         Action::Exec(path) => io_verdict(exec(path)),
         // SAFETY: kill has no memory preconditions, and signal 0 delivers nothing.
         Action::Signal(pid) => io_verdict(match unsafe { libc::kill(*pid, 0) } {
@@ -353,6 +361,24 @@ fn exec(path: &str) -> std::io::Result<()> {
         true => Ok(()),
         // It ran, so whatever failed was not the `exec`: no errno to report.
         false => Err(std::io::Error::other(format!("{path}: {status}"))),
+    }
+}
+
+/// The zone abbreviation `date +%Z` prints here, which is what a tool reading the local timezone
+/// sees: an error naming what it printed instead of `expected`.
+fn zone(expected: &str) -> std::io::Result<()> {
+    let output = Command::new("/bin/date")
+        .arg("+%Z")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    match printed.trim() == expected {
+        true => Ok(()),
+        false => Err(std::io::Error::other(format!(
+            "date +%Z printed {:?}, not {expected:?}",
+            printed.trim()
+        ))),
     }
 }
 
