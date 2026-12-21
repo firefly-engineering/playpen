@@ -14,6 +14,11 @@ is named **credential confinement** there and is enforced by construction rather
 mechanism, so it holds under every egress setting — including `open`, where an agent may bypass
 the proxy entirely and thereby only fails to authenticate._
 
+_Amended by [ADR 0033](0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md) ([#188](https://github.com/firefly-engineering/playpen/issues/188)): a kind the broker has **no phantom path** for may keep its own login **inside
+the boundary**, in the agent state directory. The kind table names it, never a policy, and today
+it is `agy` alone. playpen still places no real secret in the environment or filesystem itself;
+for that kind's login, credential confinement does not hold._
+
 ## Why
 
 **Minting is an exchange, not a lookup, and playpen must not know which forge it is talking to.**

@@ -136,3 +136,8 @@ literal form, and on macOS closing them is a small upstream change.
   decision was unreachable: nono's ABI probe stops at V6, so `FS_RESOLVE_UNIX` (ABI 9) could never be
   negotiated through upstream nono. The fork extends the probe, and Linux enforcement now holds on
   kernels ≥ 7.1._
+
+- _Amended by [ADR 0033](0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md) ([#188](https://github.com/firefly-engineering/playpen/issues/188)): the claim is qualified **per kind**. A kind the broker has no phantom path for
+  (`agy`) keeps its own login inside the boundary, readable by the whole confined tree, not scoped
+  to the run and not revoked at its end. Its credential routes, if any, keep credential
+  confinement._
