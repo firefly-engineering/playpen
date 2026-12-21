@@ -157,8 +157,34 @@ fn compile(caps: &CapabilitySet) -> Result<nono::CapabilitySet, Refusal> {
         add_path(&mut set, grant)?;
     }
     add_mach_services(&mut set, &caps.mach_services)?;
+    add_ptys(&mut set)?;
     add_exclusions(&mut set, &caps.exclusions)?;
     Ok(set)
+}
+
+/// The floor's second exception to read-only ([spec §8.2]): a confined tree may allocate a
+/// pseudo-terminal and use it, and no other terminal. Read-write on the multiplexer, and on a
+/// slave only while the sandbox extension the kernel issues to whoever allocated it is held, so
+/// another terminal of the same user stays denied. These are the rules the system's own profiles
+/// use. nono already emits `(allow pseudo-tty)` and `file-ioctl` on every `/dev/ttys*`, so neither
+/// is repeated here. Not a path grant, because no path grant can carry the extension filter.
+///
+/// [spec §8.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#82-the-floor
+#[cfg(target_os = "macos")]
+fn add_ptys(set: &mut nono::CapabilitySet) -> Result<(), Refusal> {
+    set.add_platform_rule("(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))")
+        .map_err(translate)?;
+    set.add_platform_rule(
+        "(allow file-read* file-write* file-ioctl \
+         (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))",
+    )
+    .map_err(translate)
+}
+
+/// Landlock has no filter for "a terminal this tree allocated", so the Linux floor grants none.
+#[cfg(target_os = "linux")]
+fn add_ptys(_: &mut nono::CapabilitySet) -> Result<(), Refusal> {
+    Ok(())
 }
 
 /// Request a required capability explicitly, never through a backend default: an explicit request

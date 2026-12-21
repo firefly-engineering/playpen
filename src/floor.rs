@@ -85,6 +85,9 @@ const PATHS: &[(&str, Scope)] = &[
 
 /// The null device is a sink, not storage: writing to it reveals and keeps nothing, and a
 /// program that cannot open it for writing breaks in ways unrelated to its boundary.
+///
+/// The floor's other exception, a pseudo-terminal the confined tree allocates (macOS), is no path
+/// grant: it needs a filter only the backend can emit (`backend::add_ptys`).
 const SINKS: &[&str] = &["/dev/null"];
 
 /// Names a dedicated floor, for an operator whose OS is not an FHS tree. It describes the host,

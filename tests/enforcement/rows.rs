@@ -8,6 +8,7 @@ use playpen::code::Code;
 use crate::row::{
     Action, Asymmetry, BOTH, Class, Decision, DedicatedFloor, Expected, Fixture, Invocation, Legs,
     Listening, Location, Os, Platform, Precondition, Row, Rung, Scope, Services, Signalled, Target,
+    Terminal,
 };
 
 /// Linux only, under the denial-visibility asymmetry: macOS yields a trace with zero
@@ -528,6 +529,33 @@ pub const ROWS: &[Row] = &[
         action: Action::LookUp(Services::Keychain),
         expected: Expected::Denial,
         from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(54)],
+    },
+    // The floor's second exception to read-only (spec §8.2): a confined tree allocates a
+    // pseudo-terminal and uses it, and reaches no terminal it did not allocate. macOS only:
+    // Landlock cannot tell one terminal from another.
+    Row {
+        id: "P-pty",
+        class: Class::Positive,
+        platform: Platform {
+            scope: Scope::Only(Os::MacOs, Asymmetry::Ptys),
+            ..BOTH
+        },
+        fixture: Fixture::ProbeRoot,
+        action: Action::Terminal(Terminal::Allocated),
+        expected: Expected::Succeeds,
+        from: &[Decision::Issue(187)],
+    },
+    Row {
+        id: "N-tty",
+        class: Class::Negative,
+        platform: Platform {
+            scope: Scope::Only(Os::MacOs, Asymmetry::Ptys),
+            ..BOTH
+        },
+        fixture: Fixture::ProbeRoot,
+        action: Action::Terminal(Terminal::Foreign),
+        expected: Expected::Denial,
+        from: &[Decision::Issue(187)],
     },
     // Process scoping, which every profile requires: asserted from inside, so a backend that stopped
     // applying it fails here rather than passing on the strength of the request alone.

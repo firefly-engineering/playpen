@@ -114,6 +114,8 @@ ledger! {
     Exclusions => "subtracting a subpath from a grant",
     // Spec §15.4, item 9: only the macOS floor reaches the host's timezone (#176).
     Timezone => "the host's timezone",
+    // Spec §15.4, item 10: Landlock has no filter for a terminal this tree allocated (#187).
+    Ptys => "pseudo-terminal allocation",
 }
 
 /// A host precondition a row needs, each probed explicitly and skipping by its own stable name
@@ -415,6 +417,8 @@ pub enum Action {
     ReadInherited,
     /// The probe looks up each of the services by name in its bootstrap namespace (macOS).
     LookUp(Services),
+    /// The probe uses a terminal device: one it allocates, or one it did not.
+    Terminal(Terminal),
     /// The probe sends signal 0 to the process: the permission check alone.
     Signal(Signalled),
     /// The probe connects to the socket.
@@ -539,6 +543,7 @@ impl Action {
             | Action::Zone
             | Action::ReadInherited
             | Action::LookUp(_)
+            | Action::Terminal(_)
             | Action::Signal(_)
             | Action::Connect(_) => fixture == Fixture::ProbeRoot,
             Action::Refuse(_)
@@ -611,6 +616,20 @@ pub enum Services {
     ///
     /// [spec §8.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#82-the-floor
     Keychain,
+}
+
+/// A terminal device, named by who allocated it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminal {
+    /// A pseudo-terminal the probe allocates itself, with a child writing a line through its slave
+    /// and the probe reading it back on the master ([spec §8.2]).
+    ///
+    /// [spec §8.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#82-the-floor
+    Allocated,
+    /// The slave of a pseudo-terminal the suite allocates outside, before the row runs, and holds
+    /// open until it is done: a terminal of the same user that the confined tree did not allocate.
+    /// The probe opens it for writing.
+    Foreign,
 }
 
 /// A process running outside every boundary, which process scoping keeps out of reach: started by
