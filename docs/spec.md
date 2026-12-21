@@ -334,8 +334,8 @@ boundary. Where pinning is wanted, it belongs on the shim declaration.
 Each **profile** has its own **agent state directory** for each kind
 ([ADR 0021](adr/0021-agent-state-belongs-to-the-profile.md)). playpen owns it and creates it under
 its state directory on first use, and never removes it. The agent is pointed at it by the kind's
-private redirect variable ([§12](#12-the-kind-table)). The real `~/.claude` or `~/.omp` is never
-granted.
+private redirect variable ([§12](#12-the-kind-table)), or by `HOME` where its binary has none
+([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The real `~/.claude` or `~/.omp` is never granted.
 
 - **Keyed by profile × kind, never by workspace.** The directory holds transcripts, history and
   memory, which contain whatever the writing run could read. Only runs whose reach is that
@@ -842,7 +842,10 @@ Rules:
   stated exception to refusal-never-silent-downgrade, and it is earned because it fails closed.
 - **`HOME` and `PATH` pass through unrewritten by default.** Rewriting `HOME` would be remapping
   in an env-var costume. A passed-through `PATH` may name directories outside every grant, so a
-  profile with a toolchain sets `PATH` itself ([§8.8](#88-concrete-consequences)).
+  profile with a toolchain sets `PATH` itself ([§8.8](#88-concrete-consequences)). The one case
+  where playpen rewrites `HOME` is a kind whose state-dir redirect is `HOME`
+  ([§12](#12-the-kind-table)): in its runs `HOME` is the agent state directory, and the real home
+  stays denied at its real path.
 - **Fragments carry names, never values.** A value is a fact about one host, so it reaches the
   policy through generation.
 - **`SSH_AUTH_SOCK` is permanently forbidden** (`refusal.env.forbidden`). It names a
@@ -903,6 +906,11 @@ share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-o
 **Reserved names.** Every name in the table above is reserved in every run, whether or not it is
 written. A policy `set:` or `env.allow` entry that collides with one is
 `refusal.env.reserved`: two authors of one variable is "which rule won" in miniature.
+
+`HOME` is the exception, where a kind's redirect is `HOME` ([§12](#12-the-kind-table)). A policy
+may set `HOME`, and the kind is known only at launch, so `HOME` is reserved **only in a run of
+such a kind**: the collision is `refusal.env.reserved` at launch, and `playpen check` passes the
+same policy ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)).
 
 ### 9.3 Inward and outward
 
@@ -1249,9 +1257,13 @@ nothing was found writable, so it is not reported as if it had been.
 ## 12. The kind table
 
 The kind table is playpen-owned and compiled in. It is the **only** place per-agent knowledge
-lives. An unrecognised kind is a refusal. A future kind whose binary has no private state-dir
-redirect is also a refusal; it never gets an `XDG_CONFIG_HOME` exception, because XDG would
-redirect `git`, `gh` and every other XDG-aware tool too.
+lives. An unrecognised kind is a refusal. A kind whose binary has no private state-dir redirect
+names **`HOME`** as its redirect, as a last resort: the binary is measured to have none, and its
+row says so ([ADR 0031](adr/0031-a-kind-with-no-private-redirect-moves-home.md)). The child's `HOME` is then the
+agent state directory, for every tool in the run. Such a kind never gets an `XDG_CONFIG_HOME`
+exception: XDG would redirect `git`, `gh` and every other XDG-aware tool too, and only in part,
+where `HOME` moves each of them whole. No kind in the table below redirects through `HOME` yet
+([#177](https://github.com/firefly-engineering/playpen/issues/177)).
 
 | | `claude` | `omp` |
 |---|---|---|
@@ -2126,7 +2138,7 @@ for a refusal no row can reach, and is named, entry by entry, in its unprovoked 
 | `refusal.route.ambiguous` | coherence | two routes on one host, neither prefix extending the other |
 | `refusal.endpoint.unknown` † | coherence | a reference to an undeclared endpoint rule set |
 | `refusal.endpoint.unsatisfiable` † | coherence | a rule set that no path under the route's prefix can match |
-| `refusal.env.reserved` † | coherence | a policy entry collides with a reserved name ([§9.2](#92-set-entries)) |
+| `refusal.env.reserved` † | coherence; launch for `HOME` | a policy entry collides with a reserved name ([§9.2](#92-set-entries)). `HOME` is reserved only in a run of a kind that redirects through it, which only a launch knows |
 | `refusal.env.forbidden` | coherence | `SSH_AUTH_SOCK` in `env.allow`, an env fragment, or `set:` |
 | `refusal.env.duplicate` † | coherence | one profile both passes a name through (`env.allow`, or a fragment it lists) and sets it ([§9.1](#91-layers)). Two pass-through sites for one name are coherent; `set:` over the **floor** stays the one blessed precedence |
 | `refusal.root.relative` † | coherence | a brought or toolchain root's path is not absolute |
