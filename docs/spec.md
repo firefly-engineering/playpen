@@ -765,7 +765,45 @@ Supervisor-held descriptors (lock files, the listener) stay in the parent.
 - `git` inside the boundary has **no user identity** by default. The fix is for the profile to
   state a committer identity, for example through `set:`, not to grant `~/.gitconfig`, which
   can name a credential helper.
-- A denied read under `$HOME` returns `EPERM`, which is honest and distinguishable from absence.
+- A denied read under `$HOME` returns `EPERM` on macOS and `EACCES` on Linux, which is honest and
+  distinguishable from absence.
+- **A toolchain alone does not put its tools on `PATH`.** `PATH` passes through from the host
+  ([§9.1](#91-layers)), and a host `PATH` names profile directories such as
+  `/etc/profiles/per-user/<user>/bin`, `~/.nix-profile/bin` or `/opt/homebrew/bin`, which are not
+  toolchain roots and cannot be ([§8.3](#83-toolchain)). On macOS the lookup fails: `go`, `gh`,
+  `jj` and `nix` were "command not found" with their store paths granted, and `git` resolved to
+  `/usr/bin/git`, the Xcode stub, which fails. On Linux the lookup succeeds, because Landlock gates
+  what a path resolves to and never the walk to it, and the `exec` then fails `EACCES`: the
+  profile's link points at a store path outside the closure. The fix is for the profile to set
+  `PATH` to the `bin` directories of the packages it declares; on Nix, `lib.makeBinPath` of the
+  list given to `closureRoots`.
+- **A host config file the boundary denies is fatal, where an absent one would not be.** git, gh
+  and jj each read a missing config file as empty and abort on one they cannot read. playpen
+  cannot make the denied file look absent: a denial is never `ENOENT`
+  ([law 11](#3-standing-laws)). `EACCES` is tolerated no better than `EPERM` (home directory shown
+  as `~`):
+
+  | Tool | macOS (`EPERM`) | Linux (`EACCES`) |
+  |---|---|---|
+  | git | `fatal: unable to access '~/.config/git/config': Operation not permitted` | `warning: unable to access '~/.config/git/config': Permission denied`, then `fatal: unknown error occurred while reading the configuration files` |
+  | gh | `failed to read configuration: open ~/.config/gh/config.yml: operation not permitted` | `failed to read configuration: open ~/.config/gh/config.yml: permission denied` |
+  | jj | `"/etc/gitconfig" could not be read`, and `~/.config/jj/config.toml` unreadable | `Cannot access ~/.config/jj/config.toml`: `Permission denied (os error 13)` |
+
+  The fix is to point each tool at a file the boundary can read, or at one that is absent, through
+  `set:`:
+  - `GIT_CONFIG_NOSYSTEM: "1"`, for git and for jj, which reads `/etc/gitconfig` through gix;
+  - `XDG_CONFIG_HOME: !area <workspace>/<area>`, which moves every XDG config directory into an
+    area. git still reads `~/.gitconfig`, so a host that has one needs `GIT_CONFIG_GLOBAL` too.
+    The per-tool alternative is `GIT_CONFIG_GLOBAL` and `GH_CONFIG_DIR`;
+  - `JJ_CONFIG`: a readable file holding the identity and `signing.behavior = "drop"`, since no
+    signing key or agent is reachable.
+- **`/tmp` is not writable**: `EPERM` on macOS, `EACCES` on Linux. The writable temporary
+  directory is `TMPDIR`, the run scratch, which is new for every run ([§9.2](#92-set-entries)).
+
+Measured for [#172](https://github.com/firefly-engineering/playpen/issues/172): on macOS 27.2.1
+with nix git 2.55, gh 2.101 and Homebrew jj 0.48, and on NixOS with Linux 7.1 and nix git 2.55,
+gh 2.97 and jj 0.43. The NixOS host had no `/etc/gitconfig`, so jj's system-file failure is
+measured on macOS only. The `set:` entries above made all three tools work on both.
 
 ---
 
@@ -803,7 +841,8 @@ Rules:
 - **An allow-listed name that is absent from the host env is simply absent.** This is the one
   stated exception to refusal-never-silent-downgrade, and it is earned because it fails closed.
 - **`HOME` and `PATH` pass through unrewritten by default.** Rewriting `HOME` would be remapping
-  in an env-var costume.
+  in an env-var costume. A passed-through `PATH` may name directories outside every grant, so a
+  profile with a toolchain sets `PATH` itself ([§8.8](#88-concrete-consequences)).
 - **Fragments carry names, never values.** A value is a fact about one host, so it reaches the
   policy through generation.
 - **`SSH_AUTH_SOCK` is permanently forbidden** (`refusal.env.forbidden`). It names a
@@ -975,6 +1014,7 @@ workspaces:
       landing: { lifetime: persistent }                  # concurrency defaults to exclusive
       cargo-cache: { lifetime: persistent, concurrency: shared }
       target: { lifetime: ephemeral }
+      xdg-config: { lifetime: ephemeral }                # empty, so XDG config files are absent, not denied
     forge: { org: firefly-engineering }
     credentials:
       - host: github.com
@@ -1002,12 +1042,18 @@ profiles:
     toolchain:                       # emitted by playpen.lib.closureRoots on a Nix host
       - { path: /nix/store/…-git-2.51.2 }
       - { path: /nix/store/…-jujutsu-0.33.0 }
+      - { path: /nix/store/…-jj-config.toml }
       # …one root per store path in the closure
     env:
       fragments: [rust]
       allow: [COLORTERM]
       set:
         CARGO_HOME: !area playpen/cargo-cache
+        # lib.makeBinPath of the packages given to closureRoots: the host PATH is not granted
+        PATH: /nix/store/…-git-2.51.2/bin:/nix/store/…-jujutsu-0.33.0/bin
+        GIT_CONFIG_NOSYSTEM: "1"
+        XDG_CONFIG_HOME: !area playpen/xdg-config
+        JJ_CONFIG: /nix/store/…-jj-config.toml       # the identity, and signing.behavior = "drop"
         GIT_AUTHOR_NAME: playpen agent
         GIT_AUTHOR_EMAIL: agent@example.invalid
         GIT_COMMITTER_NAME: playpen agent
