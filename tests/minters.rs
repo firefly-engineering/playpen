@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -194,17 +194,11 @@ fn a_route_naming_an_undeclared_minter_refuses() {
     assert_eq!(output.status.code(), Some(125), "{output:?}");
 }
 
-/// Two routes a run would resolve on one host, whose prefixes are not ordered by strict extension,
-/// are a coherence refusal: `path_prefix` selects the credential, and an unordered pair is a tie
-/// the proxy would break silently ([spec §7.1]). Like every coherence rule, `check` makes it without
-/// looking at this host, and no minter runs.
-#[test]
-fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
-    let fx = Fixture::new();
-    // A minter that would leave a trace if it ran at all.
-    let witness = fx.root().join("minted");
-    let policy = fx.policy_named(
-        "ambiguous.json",
+/// A policy whose one profile selects workspaces `a` and `b`, each with one route on
+/// `api.example`, under `a` and `b`. Their minter leaves a trace at `witness` if it runs at all.
+fn two_workspace_routes(fx: &Fixture, witness: &Path, a: &str, b: &str) -> PathBuf {
+    fx.policy_named(
+        "routes.json",
         &json!({
             "version": 1,
             "minters": {"m": {"command": [
@@ -216,7 +210,7 @@ fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
                     "roots": [],
                     "credentials": [{
                         "host": "api.example",
-                        "path_prefix": "/repos/a/",
+                        "path_prefix": a,
                         "minter": "m",
                         "delivery": {"env": "A_TOKEN"},
                     }],
@@ -225,7 +219,7 @@ fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
                     "roots": [],
                     "credentials": [{
                         "host": "api.example",
-                        "path_prefix": "/repos/b/",
+                        "path_prefix": b,
                         "minter": "m",
                         "delivery": {"env": "B_TOKEN"},
                     }],
@@ -236,7 +230,19 @@ fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
                 "toolchain": [],
             }},
         }),
-    );
+    )
+}
+
+/// Two routes a run would resolve on one host with the same prefix are a coherence refusal:
+/// `path_prefix` selects the credential, and equal prefixes are a tie the proxy would break
+/// silently ([spec §7.1]). Like every coherence rule, `check` makes it without looking at this
+/// host, and no minter runs.
+#[test]
+fn two_routes_on_one_host_with_the_same_prefix_refuse() {
+    let fx = Fixture::new();
+    // A minter that would leave a trace if it ran at all.
+    let witness = fx.root().join("minted");
+    let policy = two_workspace_routes(&fx, &witness, "/repos/a/", "/repos/a/");
     let output = fx
         .run_under(&policy, &[&os_bin("true")])
         .output()
@@ -249,6 +255,7 @@ fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
     assert!(message.contains("\"api.example\""), "{message}");
     assert!(message.contains("workspace:a.credentials[0]"), "{message}");
     assert!(message.contains("workspace:b.credentials[0]"), "{message}");
+    assert!(message.contains("\"/repos/a/\""), "{message}");
     assert!(!witness.exists(), "a minter ran for a refused policy");
     let output = fx
         .playpen(&[
@@ -260,6 +267,26 @@ fn two_routes_on_one_host_that_are_not_ordered_by_prefix_refuse() {
         .output()
         .expect("playpen check");
     assert_eq!(output.status.code(), Some(125), "{output:?}");
+}
+
+/// Disjoint prefixes on one host never both match a request, so two workspaces of one profile may
+/// each hold a route there: the forge's org in the path is what keeps them apart ([spec §7.1]).
+#[test]
+fn two_routes_on_one_host_with_disjoint_prefixes_pass_check() {
+    let fx = Fixture::new();
+    let witness = fx.root().join("minted");
+    let policy = two_workspace_routes(&fx, &witness, "/repos/org-a/", "/repos/org-b/");
+    let output = fx
+        .playpen(&[
+            "check",
+            "--no-filesystem",
+            "--policy",
+            policy.to_str().expect("a UTF-8 path"),
+        ])
+        .output()
+        .expect("playpen check");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!witness.exists(), "check ran a minter");
 }
 
 /// Each way a minter can fail has its own code, and the agent never runs: launching without the

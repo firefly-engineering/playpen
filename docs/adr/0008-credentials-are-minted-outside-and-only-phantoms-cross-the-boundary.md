@@ -189,3 +189,9 @@ written down rather than left to be discovered in a source file.
 
 - _Amended by [ADR 0022](0022-playpen-pins-a-maintained-fork-of-nono.md): `nono-proxy` comes from the same fork revision as `nono`, not from
   crates.io._
+
+- _Amended by [#173](https://github.com/firefly-engineering/playpen/issues/173): **only equal
+  prefixes are ambiguous.** The refusal above named the wrong case. Disjoint prefixes on one host
+  never both match a path, so they cannot tie and are accepted; nested ones are accepted, the
+  longest matching prefix winning. Only two routes on one host with the same prefix are refused
+  with `refusal.route.ambiguous`, naming both routes, the host and the shared prefix._

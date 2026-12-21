@@ -158,8 +158,8 @@ writing it back logs the host out, so playpen ships none.
 The pairing of a destination — a host plus a literal path prefix — with the credential to
 present there and the **delivery** that points the agent at it. The unit the **proxy** matches
 against, and the reason two workspaces' credentials stay distinct in *use* and not merely at
-minting: a forge names the org in the path. Two routes on one host, neither path prefix
-extending the other, are ambiguous and playpen refuses.
+minting: a forge names the org in the path. The longest matching prefix wins; two routes on one
+host with the same path prefix are ambiguous and playpen refuses.
 
 Attaches to the **workspace** when the credential minimizes to that workspace's **forge scope**,
 and to the **profile** otherwise. Both resolve into one table, provenance retained.

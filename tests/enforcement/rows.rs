@@ -201,7 +201,7 @@ profiles:
       - { host: api.example, path_prefix: /, minter: undeclared, delivery: { env: SUITE_TOKEN } }
 ";
 
-/// Two routes on one host, neither prefix extending the other.
+/// Two routes on one host with the same prefix.
 const TIED_ROUTES: &str = "\
 version: 1
 minters:
@@ -214,7 +214,7 @@ profiles:
     toolchain: []
     credentials:
       - { host: api.example, path_prefix: /a/, minter: m, delivery: { env: SUITE_A } }
-      - { host: api.example, path_prefix: /b/, minter: m, delivery: { env: SUITE_B } }
+      - { host: api.example, path_prefix: /a/, minter: m, delivery: { env: SUITE_B } }
 ";
 
 /// A route naming an endpoint rule set the policy does not declare.
@@ -902,7 +902,7 @@ pub const ROWS: &[Row] = &[
         "R-route-ambiguous",
         Invocation::Policy(TIED_ROUTES),
         Code::RouteAmbiguous,
-        &[Decision::Adr(16), Decision::Issue(89)],
+        &[Decision::Adr(16), Decision::Issue(89), Decision::Issue(173)],
     ),
     refused(
         "R-endpoint-unknown",
