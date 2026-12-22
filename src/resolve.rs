@@ -434,6 +434,7 @@ pub fn routes(policy: &Policy, name: &str, selected: &Profile) -> Vec<ResolvedRo
                     from: format!("{FROM_ENDPOINTS}{set}"),
                 })
                 .collect(),
+            answer: route.answer,
             from,
         })
         .collect()
@@ -462,6 +463,11 @@ pub struct ResolvedRoute {
     ///
     /// [spec §7.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#76-endpoint-rule-sets
     pub endpoints: Vec<ResolvedRuleSet>,
+    /// What the broker answers itself on this route ([ADR 0034]). Absent on an ordinary route.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<crate::policy::Answer>,
     /// Where the route was written, the bridge back to the policy.
     pub from: String,
 }

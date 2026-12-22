@@ -173,6 +173,30 @@ fn mode_no_is_an_invalid_variant() {
     assert!(refusal.message().contains("`no`"), "{refusal}");
 }
 
+/// A route's `answer` names what the broker answers itself ([ADR 0034]). Its one value parses;
+/// any other is a type refusal naming where the route wrote it, as every unknown variant is.
+///
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+#[test]
+fn a_route_answer_is_oauth_refresh_or_refused_where_the_route_wrote_it() {
+    let route = |answer: &str| {
+        format!(
+            "{MINIMAL}    credentials:\n      - host: oauth2.googleapis.com\n        \
+             path_prefix: /token\n        minter: m\n        delivery: {{ env: T }}\n        \
+             answer: {answer}\n"
+        )
+    };
+    let policy = parse(&route("oauth-refresh")).expect("an answered route parses");
+    assert_eq!(
+        policy.profiles["dev"].credentials[0].answer,
+        Some(Answer::OauthRefresh)
+    );
+    let refusal = refused(&route("oauth-anything"), Code::PolicyType);
+    assert!(names(&refusal, 15, 17), "{refusal}");
+    assert!(refusal.message().contains("`oauth-anything`"), "{refusal}");
+    assert!(refusal.message().contains("oauth-refresh"), "{refusal}");
+}
+
 /// An endpoint `path` richer than the two tokens is refused where it was written, with its line
 /// and column ([spec §7.6]): playpen parses the glob itself, so a pattern it does not have is
 /// never taken literally.
