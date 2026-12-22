@@ -1419,7 +1419,11 @@ where `HOME` moves each of them whole. `agy` is the one kind that redirects thro
   These file names are agy 1.6.0's, measured on macOS 27 in the agy spike
   ([quartermaster#412](https://github.com/firefly-engineering/quartermaster/issues/412#issuecomment-7926860484)),
   not re-run on playpen's side. Hosts seen: `oauth2.googleapis.com` and
-  `daily-cloudcode-pa.googleapis.com`.
+  `daily-cloudcode-pa.googleapis.com`. The login is granted
+  `https://www.googleapis.com/auth/cloud-platform` with offline access (the host login of agy
+  1.6.0, 2026-12-22,
+  [#189](https://github.com/firefly-engineering/playpen/issues/189#issuecomment-7957495111)), so it
+  reaches every Google Cloud resource of the account, not the model API alone.
 
 - **Scratch and proxy entries are an agent's own spellings of `TMPDIR` and `HTTPS_PROXY`**, for an
   agent that reads them in their place, and are written with the same values under the same
@@ -2172,6 +2176,7 @@ exactly the information both ledgers exist to carry.
     (`agy`), the login sits in the agent state directory
     ([ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)). The whole confined tree can read it and send it
     anywhere; it is the operator's full login, not scoped to the run; and no revoker runs at exit.
+    For `agy` that login carries the `cloud-platform` scope ([§12](#12-the-kind-table)).
     Left open because the alternative is the agent run unconfined, holding the same login beside
     everything else in the home. It closes per kind when the broker gains a phantom path
     ([#189](https://github.com/firefly-engineering/playpen/issues/189) for `agy`).
