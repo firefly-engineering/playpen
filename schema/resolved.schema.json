@@ -310,6 +310,17 @@
             "$ref": "#/$defs/ResolvedRuleSet"
           }
         },
+        "answer": {
+          "description": "What the broker answers itself on this route ([ADR 0034]). Absent on an ordinary route.\n\n[ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Answer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "from": {
           "description": "Where the route was written, the bridge back to the policy.",
           "type": "string"
@@ -359,6 +370,16 @@
       "required": [
         "method",
         "path"
+      ]
+    },
+    "Answer": {
+      "description": "A request the broker answers itself on a credential route ([spec §7.1], [ADR 0034]). One value:\na token endpoint, whose refresh grant presenting the session phantom gets the phantom back.\n\n[spec §7.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#71-credential-route\n[ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md",
+      "oneOf": [
+        {
+          "description": "An OAuth 2.0 refresh grant ([RFC 6749 §6]) whose `refresh_token` is the session phantom.\n\n[RFC 6749 §6]: https://www.rfc-editor.org/rfc/rfc6749#section-6",
+          "type": "string",
+          "const": "oauth-refresh"
+        }
       ]
     },
     "Provenance": {

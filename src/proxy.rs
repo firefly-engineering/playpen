@@ -631,39 +631,88 @@ pub struct Route {
     pub path_prefix: String,
     pub secret: Secret,
     pub allowed: Allowed,
+    /// What the broker answers itself on this route rather than forwarding ([ADR 0034]). `None`
+    /// on an ordinary route, which forwards everything it does not deny.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    pub answer: Option<crate::policy::Answer>,
 }
 
 /// One route's real secret, held so that **renewal can replace it in place** ([spec §7.2]): the
 /// proxy reads it on every request and the supervisor's renewal writes it between two of them,
 /// so it is behind a lock and shared rather than owned by either.
 ///
+/// Beside it, when it expires, which is what an answered refresh grant states as its lifetime
+/// ([ADR 0034]). `None` where that is not known or the credential has lapsed, which the answer
+/// treats alike.
+///
 /// Zeroized on every write and on the last drop, so a token that has been renewed away does not
 /// stay in this process's memory behind the one that replaced it.
 ///
 /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
 #[derive(Clone)]
-pub struct Secret(Arc<Mutex<Zeroizing<String>>>);
+pub struct Secret(Arc<Mutex<Held>>);
+
+/// What a [`Secret`] guards: the token, and when it expires in whole seconds since the epoch.
+struct Held {
+    token: Zeroizing<String>,
+    expires_at: Option<u64>,
+}
 
 impl Secret {
+    /// A secret whose expiry is not known, which an answer treats as lapsed.
     pub fn new(secret: String) -> Self {
-        Self(Arc::new(Mutex::new(Zeroizing::new(secret))))
+        Self::held(secret, None)
     }
 
-    /// Put `secret` in place of what this held, which is zeroized as it goes.
-    pub fn replace(&self, secret: String) {
-        *self.held() = Zeroizing::new(secret);
+    /// A secret that expires at `expires_at`, in whole seconds since the epoch.
+    pub fn expiring(secret: String, expires_at: u64) -> Self {
+        Self::held(secret, Some(expires_at))
+    }
+
+    fn held(secret: String, expires_at: Option<u64>) -> Self {
+        Self(Arc::new(Mutex::new(Held {
+            token: Zeroizing::new(secret),
+            expires_at,
+        })))
+    }
+
+    /// Put `secret`, expiring at `expires_at`, in place of what this held, which is zeroized as it
+    /// goes.
+    pub fn replace(&self, secret: String, expires_at: Option<u64>) {
+        let mut held = self.lock();
+        held.token = Zeroizing::new(secret);
+        held.expires_at = expires_at;
+    }
+
+    /// Mark the credential lapsed: a re-mint failed, so its expiry is no longer one to state
+    /// ([spec §7.2]). The token stays, because the provider is still the one to refuse it.
+    ///
+    /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
+    pub fn lapse(&self) {
+        self.lock().expires_at = None;
     }
 
     /// The secret as it stands, copied. A copy rather than a guard because the caller goes on to
     /// talk to upstream, and a request must not hold this lock while it does: renewal would wait
     /// on the slowest destination.
     pub(crate) fn read(&self) -> Zeroizing<String> {
-        self.held().clone()
+        self.lock().token.clone()
     }
 
-    /// A poisoned lock is used anyway: what it guards is one string replaced whole, never left
-    /// half-written, and a panic in a proxy thread has already torn the run down.
-    fn held(&self) -> std::sync::MutexGuard<'_, Zeroizing<String>> {
+    /// Whole seconds the credential has left at `now`, or `None` where it has lapsed, its expiry
+    /// is not known, or that expiry has passed.
+    fn remaining(&self, now: u64) -> Option<u64> {
+        self.lock()
+            .expires_at
+            .and_then(|at| at.checked_sub(now))
+            .filter(|&left| left > 0)
+    }
+
+    /// A poisoned lock is used anyway: what it guards is replaced whole, never left half-written,
+    /// and a panic in a proxy thread has already torn the run down.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
         self.0.lock().unwrap_or_else(|held| held.into_inner())
     }
 }
@@ -1127,8 +1176,42 @@ fn intercept(mut client: TcpStream, target: &str, broker: &Broker) {
     let Some(head) = read_head(&mut inside) else {
         return;
     };
+    // What of the body the broker has already read, to be sent on before the rest of it.
+    let mut read = Vec::new();
     let rewritten = match decide(&head, &host, broker) {
         Some(Decision::Forward(rewritten)) => rewritten,
+        // **Answered, and no upstream leg occurs** ([ADR 0034]); or forwarded as it came, the
+        // body read here sent on byte for byte.
+        //
+        // [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+        Some(Decision::Inspect {
+            rewritten,
+            length,
+            secret,
+        }) => {
+            if Read::by_ref(&mut inside)
+                .take(length)
+                .read_to_end(&mut read)
+                .is_err()
+            {
+                return;
+            }
+            // Only a body that arrived whole is read for a grant: a cut-off one could end on a
+            // field that only looks complete. It is forwarded as far as it came, as any is.
+            let whole = u64::try_from(read.len()) == Ok(length);
+            if whole
+                && let Some(answered) =
+                    answer(&read, &broker.phantom, &secret, crate::minter::now_unix_s())
+            {
+                let _ = inside.write_all(answered.as_bytes());
+                let _ = inside.flush();
+                return;
+            }
+            Rewritten {
+                head: rewritten.head,
+                body: Body::None,
+            }
+        }
         // **No upstream leg occurs** ([spec §7.6]): the answer is written and the connection
         // closed before anything is opened to the destination, so the secret is never sent to a
         // destination a rule refused.
@@ -1162,7 +1245,7 @@ fn intercept(mut client: TcpStream, target: &str, broker: &Broker) {
         );
         return;
     };
-    if upstream.write_all(&rewritten.head).is_err() {
+    if upstream.write_all(&rewritten.head).is_err() || upstream.write_all(&read).is_err() {
         return;
     }
     // The body, verbatim, for exactly as long as the head said it would be. Reading until the
@@ -1210,6 +1293,80 @@ enum Decision {
     ///
     /// [spec §7.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#76-endpoint-rule-sets
     Denied,
+    /// The request selected a route the broker answers, and declares a form body small enough to
+    /// read ([ADR 0034]): read those `length` bytes, then **answer** it where it is a refresh
+    /// grant presenting the phantom, and otherwise forward `rewritten` with the bytes read, as
+    /// they came. `secret` is the route's, whose expiry the answer states.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    Inspect {
+        rewritten: Rewritten,
+        length: u64,
+        secret: Secret,
+    },
+}
+
+/// The largest body the broker reads to answer a refresh grant ([ADR 0034]). A refresh grant is a
+/// handful of short fields; anything larger is forwarded unread.
+///
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+const MAX_ANSWERED_BODY: u64 = 64 * 1024;
+
+/// The `expires_in` an answer states for a credential that has lapsed ([ADR 0034]): short, so the
+/// agent asks again soon, and never a verdict the provider did not give.
+///
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+const LAPSED_EXPIRES_IN: u64 = 60;
+
+/// The response to `body`, where it is an OAuth 2.0 refresh grant ([RFC 6749 §6]) whose
+/// `refresh_token` is `phantom`: `200`, and a JSON token response ([RFC 6749 §5.1]) handing the
+/// phantom back as the access token, with `secret`'s remaining lifetime at `now` as `expires_in`,
+/// or [`LAPSED_EXPIRES_IN`] where it has none ([ADR 0034]). `None` for anything else, which is
+/// then forwarded.
+///
+/// `body` is parsed as the form it says it is, percent-decoding and all, never matched as text.
+/// A grant that names `grant_type` or `refresh_token` other than exactly once is not one the
+/// broker can read a meaning from, so it is not answered.
+///
+/// Nothing here is logged, and the answer holds no token but the phantom.
+///
+/// [RFC 6749 §6]: https://www.rfc-editor.org/rfc/rfc6749#section-6
+/// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749#section-5.1
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+fn answer(body: &[u8], phantom: &Phantom, secret: &Secret, now: u64) -> Option<String> {
+    let mut grant_type = Vec::new();
+    let mut refresh_token = Vec::new();
+    for (name, value) in form_urlencoded::parse(body) {
+        match name.as_ref() {
+            "grant_type" => grant_type.push(value),
+            "refresh_token" => refresh_token.push(value),
+            _ => {}
+        }
+    }
+    let ([grant_type], [refresh_token]) = (grant_type.as_slice(), refresh_token.as_slice()) else {
+        return None;
+    };
+    if grant_type != "refresh_token" || refresh_token != phantom.as_str() {
+        return None;
+    }
+    let expires_in = secret.remaining(now).unwrap_or(LAPSED_EXPIRES_IN);
+    let body = serde_json::json!({
+        "access_token": phantom.as_str(),
+        "token_type": "Bearer",
+        "expires_in": expires_in,
+    })
+    .to_string();
+    // `no-store`, as RFC 6749 §5.1 has every token response say.
+    Some(format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/json\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    ))
 }
 
 /// Copy `body` from `from` to `to`, exactly as framed and no further.
@@ -1310,6 +1467,9 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
     }
     let secret = route.map(|route| route.secret.read());
     let mut body = Body::None;
+    // How many `Content-Type` headers name a form, and how many there are: a body is read for a
+    // grant only where exactly one names its type and that type is a form.
+    let (mut forms, mut content_types) = (0, 0);
     let mut out = Vec::with_capacity(head.len() + 64);
     out.extend_from_slice(format!("{method} {path} HTTP/1.1\r\n").as_bytes());
     for header in request.headers.iter() {
@@ -1328,6 +1488,23 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
                 .and_then(|value| value.trim().parse().ok())
         {
             body = Body::Length(length);
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            content_types += 1;
+            // The media type is what precedes any parameter ([RFC 9110 §8.3.1]).
+            //
+            // [RFC 9110 §8.3.1]: https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1
+            let media_type = header
+                .value
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or_default();
+            if media_type
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            {
+                forms += 1;
+            }
         }
         // The broker's own hop-by-hop headers, and the one it is about to author itself.
         if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("proxy-connection")
@@ -1373,7 +1550,24 @@ fn decide(head: &[u8], host: &str, broker: &Broker) -> Option<Decision> {
         }
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
-    Some(Decision::Forward(Rewritten { head: out, body }))
+    let rewritten = Rewritten { head: out, body };
+    // A route the broker answers reads a body only where it can be a refresh grant: a form,
+    // framed by a length, and small ([ADR 0034]). Anything else is forwarded as every route does.
+    //
+    // [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    if let Some(route) = route
+        && route.answer == Some(crate::policy::Answer::OauthRefresh)
+        && (forms, content_types) == (1, 1)
+        && let Body::Length(length) = body
+        && length <= MAX_ANSWERED_BODY
+    {
+        return Some(Decision::Inspect {
+            rewritten,
+            length,
+            secret: route.secret.clone(),
+        });
+    }
+    Some(Decision::Forward(rewritten))
 }
 
 /// The scheme as sent and the decoded `user:password`, where `value` is a `Basic` credential
@@ -1494,6 +1688,7 @@ mod tests {
             path_prefix: prefix.into(),
             secret: Secret::new(secret.into()),
             allowed: Allowed::Everything,
+            answer: None,
         }
     }
 
@@ -1511,6 +1706,7 @@ mod tests {
         match decide(head.as_bytes(), host, broker) {
             Some(Decision::Forward(rewritten)) => String::from_utf8(rewritten.head).expect("utf-8"),
             Some(Decision::Denied) => panic!("denied rather than forwarded: {head}"),
+            Some(Decision::Inspect { .. }) => panic!("read for an answer: {head}"),
             None => panic!("not a request: {head}"),
         }
     }
@@ -1566,12 +1762,26 @@ mod tests {
                 let session =
                     rustls::ServerConnection::new(Arc::clone(&config)).expect("a session");
                 let mut tls = rustls::StreamOwned::new(session, socket);
-                let Some(head) = read_head(&mut tls) else {
+                let Some(mut head) = read_head(&mut tls) else {
                     continue;
                 };
                 let anonymous = !String::from_utf8_lossy(&head)
                     .to_ascii_lowercase()
                     .contains("\r\nauthorization:");
+                // The body the head declared, recorded after it, so a test can see what arrived.
+                let length = {
+                    let mut headers = [httparse::EMPTY_HEADER; 64];
+                    let mut request = httparse::Request::new(&mut headers);
+                    let _ = request.parse(&head);
+                    request
+                        .headers
+                        .iter()
+                        .find(|header| header.name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|header| std::str::from_utf8(header.value).ok())
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let _ = Read::by_ref(&mut tls).take(length).read_to_end(&mut head);
                 recording.lock().expect("the recording").push(head);
                 let answer: &[u8] = if challenging && anonymous {
                     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
@@ -2090,6 +2300,7 @@ mod tests {
                 path_prefix: "/".into(),
                 secret: Secret::new("the-real-secret".into()),
                 allowed: Allowed::Only(vec![rule("POST", "/v1/messages")]),
+                answer: None,
             },
             phantom.clone(),
             &format!(
@@ -2138,6 +2349,7 @@ mod tests {
                         &policy,
                         &policy.workspaces["w"].credentials[0],
                     ),
+                    answer: None,
                 },
                 phantom.clone(),
                 &format!(
@@ -2526,6 +2738,7 @@ mod tests {
                 rule("GET", "/*/*/info/refs"),
                 rule("GET", "/repos/*/*/**"),
             ]),
+            answer: None,
         }]);
         let phantom = broker.phantom.as_str().to_owned();
         let head = |method: &str, path: &str| {
@@ -2598,6 +2811,7 @@ mod tests {
             path_prefix: "/".into(),
             secret: Secret::new("s".into()),
             allowed: Allowed::Only(Vec::new()),
+            answer: None,
         }])));
     }
 
@@ -2613,6 +2827,7 @@ mod tests {
             path_prefix: "/v1/".into(),
             secret: Secret::new("the-real-secret".into()),
             allowed: Allowed::Only(vec![rule("POST", "/v1/messages")]),
+            answer: None,
         }]);
         // `DELETE /other` matches neither the prefix nor the rule, so no route selects it.
         let head = format!(
@@ -2652,6 +2867,192 @@ mod tests {
         let injected = denial("evil\r\nX-Smuggled: 1");
         assert_eq!(injected.matches("\r\n\r\n").count(), 1, "{injected}");
         assert!(!injected.contains("X-Smuggled"), "{injected}");
+    }
+
+    /// Whole seconds since the epoch, as the broker reads the clock.
+    fn now() -> u64 {
+        crate::minter::now_unix_s()
+    }
+
+    /// A route on `localhost` under `/token` that answers a refresh grant ([ADR 0034]), carrying
+    /// `secret`.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    fn answering(secret: Secret) -> Route {
+        Route {
+            host: "localhost".into(),
+            path_prefix: "/token".into(),
+            secret,
+            allowed: Allowed::Everything,
+            answer: Some(crate::policy::Answer::OauthRefresh),
+        }
+    }
+
+    /// A `POST /token` carrying `body` as `content_type`, framed by its length.
+    fn posted(content_type: &str, body: &str) -> String {
+        format!(
+            "POST /token HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The JSON body of an answer, which must be a `200`.
+    fn answered_json(answer: &str) -> serde_json::Value {
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(
+            answer
+                .to_ascii_lowercase()
+                .contains("\r\ncontent-type: application/json"),
+            "{answer}"
+        );
+        let (_, body) = answer.split_once("\r\n\r\n").expect("a body");
+        serde_json::from_str(body).expect("a JSON body")
+    }
+
+    /// A refresh grant presenting the session phantom on an answered route is answered by the
+    /// broker with the phantom as the access token and the minted credential's remaining
+    /// lifetime, and **the destination receives no request** ([ADR 0034]). The form is read as a
+    /// form: a percent-encoded field name and the provider's other fields are no obstacle.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[test]
+    fn a_refresh_grant_presenting_the_phantom_is_answered_and_nothing_goes_upstream() {
+        let phantom = Phantom::random().expect("a phantom");
+        let expires_at = now() + 3600;
+        let (answer, head) = exchanged(
+            answering(Secret::expiring("the-real-token".into(), expires_at)),
+            phantom.clone(),
+            &posted(
+                "application/x-www-form-urlencoded; charset=utf-8",
+                &format!(
+                    "client_id=abc.apps&client_secret=s%2Fx&grant_type=refresh%5Ftoken\
+                     &refresh_token={}&scope=a+b",
+                    phantom.as_str()
+                ),
+            ),
+        );
+        assert!(head.is_empty(), "a request reached upstream: {head:?}");
+        let json = answered_json(&answer);
+        assert_eq!(json["access_token"], phantom.as_str(), "{json}");
+        assert_eq!(json["token_type"], "Bearer", "{json}");
+        let expires_in = json["expires_in"].as_u64().expect("whole seconds");
+        assert!(
+            (3590..=3600).contains(&expires_in),
+            "not the remaining lifetime: {expires_in}"
+        );
+        // Nothing else is returned, and never the real token.
+        assert_eq!(json.as_object().expect("an object").len(), 3, "{json}");
+        assert!(!answer.contains("the-real-token"), "{answer}");
+    }
+
+    /// A route whose credential has lapsed — a re-mint failed — still answers, with an
+    /// `expires_in` of 60 ([ADR 0034]): the agent keeps the phantom, and the provider's own `401`
+    /// on the API host stands.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[test]
+    fn a_lapsed_credential_is_still_answered_for_sixty_seconds() {
+        let phantom = Phantom::random().expect("a phantom");
+        let secret = Secret::expiring("the-real-token".into(), now() + 3600);
+        secret.lapse();
+        let (answer, head) = exchanged(
+            answering(secret),
+            phantom.clone(),
+            &posted(
+                "application/x-www-form-urlencoded",
+                &format!(
+                    "grant_type=refresh_token&refresh_token={}",
+                    phantom.as_str()
+                ),
+            ),
+        );
+        assert!(head.is_empty(), "a request reached upstream: {head:?}");
+        let json = answered_json(&answer);
+        assert_eq!(json["access_token"], phantom.as_str(), "{json}");
+        assert_eq!(json["expires_in"], 60, "{json}");
+    }
+
+    /// Every other request on an answered route is forwarded exactly as an ordinary route forwards
+    /// it, **body byte for byte** ([ADR 0034]): a refresh token that is not the phantom, another
+    /// grant type, another content type, a field given twice, and a body over the limit. A chunked
+    /// body is the next test's.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[test]
+    fn every_other_request_on_an_answered_route_reaches_the_destination_unchanged() {
+        let phantom = Phantom::random().expect("a phantom");
+        let p = phantom.as_str();
+        let form = "application/x-www-form-urlencoded";
+        let padding = "x".repeat(64 * 1024);
+        let cases = [
+            (
+                "a refresh token that is not the phantom",
+                posted(form, "grant_type=refresh_token&refresh_token=1%2F%2Freal"),
+            ),
+            (
+                "another grant type",
+                posted(form, &format!("grant_type=authorization_code&code={p}")),
+            ),
+            (
+                "another content type",
+                posted(
+                    "application/json",
+                    &format!(r#"{{"grant_type":"refresh_token","refresh_token":"{p}"}}"#),
+                ),
+            ),
+            (
+                "a refresh token given twice",
+                posted(
+                    form,
+                    &format!("grant_type=refresh_token&refresh_token={p}&refresh_token=other"),
+                ),
+            ),
+            (
+                "a body over the limit",
+                posted(
+                    form,
+                    &format!("grant_type=refresh_token&refresh_token={p}&pad={padding}"),
+                ),
+            ),
+        ];
+        for (case, request) in cases {
+            let (answer, seen) = exchanged(
+                answering(Secret::expiring("the-real-token".into(), now() + 3600)),
+                phantom.clone(),
+                &request,
+            );
+            assert!(answer.ends_with("\r\n\r\nok"), "{case}: {answer}");
+            let (_, sent) = request.split_once("\r\n\r\n").expect("a body");
+            assert!(
+                seen.ends_with(&format!("\r\n\r\n{sent}")),
+                "{case}: the body was not forwarded as it came"
+            );
+            assert!(seen.starts_with("POST /token HTTP/1.1\r\n"), "{case}");
+        }
+    }
+
+    /// An answered route reads a body for a grant only where the head frames it by a length of at
+    /// most 64 KiB ([ADR 0034]): one byte more, or a chunked body, is forwarded as framed, unread.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[test]
+    fn only_a_form_framed_by_a_length_within_the_limit_is_read_for_a_grant() {
+        let broker = brokering(vec![answering(Secret::new("s".into()))]);
+        let head = |framing: &str| {
+            format!(
+                "POST /token HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n{framing}\r\n\r\n"
+            )
+        };
+        let read = |framing: &str| match decide(head(framing).as_bytes(), "localhost", &broker) {
+            Some(Decision::Inspect { length, .. }) => Some(length),
+            Some(Decision::Forward(_)) => None,
+            _ => panic!("neither read nor forwarded: {framing}"),
+        };
+        assert_eq!(read("Content-Length: 65536"), Some(65536));
+        assert_eq!(read("Content-Length: 65537"), None);
+        assert_eq!(read("Transfer-Encoding: chunked"), None);
     }
 
     /// The body that follows a head is read to the length that head declared. A request with no
@@ -2729,6 +3130,7 @@ mod tests {
             path_prefix: "/".into(),
             secret: Secret::new("s".into()),
             allowed: Allowed::Everything,
+            answer: None,
         }]);
         assert!(broker.routed("api.anthropic.com"));
         assert!(!broker.routed("example.com"));

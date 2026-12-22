@@ -481,6 +481,10 @@ pub struct Minting {
     ///
     /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
     pub secret: crate::proxy::Secret,
+    /// What the broker answers itself on this route ([ADR 0034]), as the policy declared it.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    pub answer: Option<crate::policy::Answer>,
     /// When the credential now in `secret` expires, as the minter stated it. Replaced by each
     /// renewal, which is why the run record is written again at teardown.
     pub expires_at: String,
@@ -503,6 +507,7 @@ impl Minting {
             path_prefix: self.route.path_prefix.clone(),
             secret: self.secret.clone(),
             allowed: self.allowed.clone(),
+            answer: self.answer,
         }
     }
 
@@ -552,7 +557,15 @@ pub fn resolve(
             delivery: route.delivery.env.clone(),
             from,
             allowed: allowed(policy, route),
-            secret: crate::proxy::Secret::new(credential.secret().to_owned()),
+            // With its expiry, which an answered refresh grant states ([ADR 0034]). The mint has
+            // already refused an expiry that is not an instant.
+            //
+            // [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+            secret: match instant(&credential.expires_at) {
+                Some(at) => crate::proxy::Secret::expiring(credential.secret().to_owned(), at),
+                None => crate::proxy::Secret::new(credential.secret().to_owned()),
+            },
+            answer: route.answer,
             expires_at: credential.expires_at,
             minted_at: now_unix_s(),
             renewals: Vec::new(),
@@ -710,13 +723,16 @@ pub fn renew(policy: &crate::policy::Policy, credentials: &[Minting]) -> Renewin
                     }
                     match mint(&keeping.name, &keeping.minter, &keeping.request) {
                         Ok(minted) => {
-                            keeping.secret.replace(minted.secret().to_owned());
+                            let expires_at = instant(&minted.expires_at);
+                            keeping
+                                .secret
+                                .replace(minted.secret().to_owned(), expires_at);
                             keeping.minted_at = now_unix_s();
                             // The credential is live either way — the secret is already in place —
                             // but an expiry renewal cannot order is one it can never act on again,
                             // so this is the last renewal of it and the record says so rather than
                             // the credential quietly becoming the launch's last one.
-                            let unreadable = match instant(&minted.expires_at) {
+                            let unreadable = match expires_at {
                                 Some(expires_at) => {
                                     keeping.expires_at = expires_at;
                                     false
@@ -746,6 +762,7 @@ pub fn renew(policy: &crate::policy::Policy, credentials: &[Minting]) -> Renewin
                         }
                         Err(refusal) => {
                             keeping.lapsed = true;
+                            keeping.secret.lapse();
                             report(&reporting, |renewed| {
                                 renewed.lapsed.push(format!(
                                     "the credential for {}{} was not renewed, so it lapses and \
@@ -816,7 +833,7 @@ impl Drop for Renewing {
 
 /// Now, in whole seconds since the epoch. A clock before 1970 is a host fault, and then every
 /// credential reads as due at once, which re-mints rather than hangs.
-fn now_unix_s() -> u64 {
+pub(crate) fn now_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -1314,6 +1331,7 @@ mod tests {
             from: "profile:p.credentials[0]".into(),
             allowed: crate::proxy::Allowed::Everything,
             secret: crate::proxy::Secret::new(minted.secret().to_owned()),
+            answer: None,
             expires_at: minted.expires_at.clone(),
             minted_at: now_unix_s(),
             renewals: Vec::new(),
@@ -1369,6 +1387,7 @@ mod tests {
             from: "profile:p.credentials[0]".into(),
             allowed: crate::proxy::Allowed::Everything,
             secret: crate::proxy::Secret::new("the-first-secret".into()),
+            answer: None,
             minted_at: now_unix_s(),
             renewals: Vec::new(),
             // Already expired, so renewal is due at once.
@@ -1441,6 +1460,7 @@ mod tests {
             from: "workspace:w.credentials[0]".into(),
             allowed: crate::proxy::Allowed::Everything,
             secret: crate::proxy::Secret::new("the-first-secret".into()),
+            answer: None,
             minted_at: now_unix_s(),
             renewals: Vec::new(),
             expires_at: "2020-01-01T00:00:00Z".into(),

@@ -806,6 +806,16 @@ fn render_routes(
             route.host, route.path_prefix, route.delivery_env
         );
         writeln!(out, "  {}  (from {})", OneLine(&line), OneLine(&route.from))?;
+        // What the broker answers itself on this route rather than forwarding ([ADR 0034]).
+        //
+        // [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+        match route.answer {
+            Some(crate::policy::Answer::OauthRefresh) => writeln!(
+                out,
+                "    answers oauth-refresh: a refresh grant presenting the phantom gets it back"
+            )?,
+            None => {}
+        }
         if route.endpoints.is_empty() {
             writeln!(out, "    unrestricted")?;
         }

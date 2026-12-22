@@ -570,6 +570,52 @@ fn explain_states_the_resolved_route_table_with_provenance_and_no_token() {
     assert!(routes.contains("    unrestricted\n"), "{routes}");
 }
 
+/// A route the broker answers says so in both forms ([ADR 0034]), and an ordinary one does not:
+/// the route is otherwise ordinary, in the same table, and what is answered on it is the one
+/// thing an operator cannot read off its host and prefix.
+///
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+#[test]
+fn explain_names_a_route_the_broker_answers_in_both_forms() {
+    let fx = Fixture::new();
+    let policy = policy_with(
+        &fx,
+        "answered.json",
+        serde_json::json!([
+            {
+                "host": "oauth2.googleapis.com",
+                "path_prefix": "/token",
+                "minter": "m",
+                "delivery": {"env": "AGY_TOKEN"},
+                "answer": "oauth-refresh",
+            },
+            {
+                "host": "cloudcode-pa.googleapis.com",
+                "path_prefix": "/",
+                "minter": "m",
+                "delivery": {"env": "AGY_TOKEN"},
+            },
+        ]),
+    );
+    let policy = policy.to_str().expect("utf-8");
+    let json: Value =
+        serde_json::from_str(&explain(&fx, &["p", "--policy", policy, "--json"])).expect("JSON");
+    let routes = json["routes"].as_array().expect("a route table");
+    assert_eq!(routes[0]["answer"], "oauth-refresh", "{routes:?}");
+    assert_eq!(routes[1]["answer"], Value::Null, "{routes:?}");
+
+    let human = explain(&fx, &["p", "--policy", policy]);
+    let routes = human.split_once("\nroutes\n").expect("a routes section").1;
+    assert!(
+        routes.contains(
+            "  oauth2.googleapis.com/token  deliver AGY_TOKEN  (from profile:p.credentials[0])\n    \
+             answers oauth-refresh: a refresh grant presenting the phantom gets it back\n"
+        ),
+        "{routes}"
+    );
+    assert_eq!(routes.matches("answers").count(), 1, "{routes}");
+}
+
 /// A policy whose profile resolves `credentials`, for the route-table questions that do not care
 /// what a route says.
 fn policy_with(fx: &Fixture, name: &str, credentials: serde_json::Value) -> PathBuf {

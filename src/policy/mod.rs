@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_saphyr::Spanned;
 
 use crate::capability::Access;
@@ -221,6 +221,26 @@ pub struct Route {
     pub delivery: Delivery,
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// What the broker answers itself on this route rather than forwarding ([ADR 0034]). Absent on
+    /// an ordinary route, which forwards everything.
+    ///
+    /// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+    #[serde(default)]
+    pub answer: Option<Answer>,
+}
+
+/// A request the broker answers itself on a credential route ([spec §7.1], [ADR 0034]). One value:
+/// a token endpoint, whose refresh grant presenting the session phantom gets the phantom back.
+///
+/// [spec §7.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#71-credential-route
+/// [ADR 0034]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Answer {
+    /// An OAuth 2.0 refresh grant ([RFC 6749 §6]) whose `refresh_token` is the session phantom.
+    ///
+    /// [RFC 6749 §6]: https://www.rfc-editor.org/rfc/rfc6749#section-6
+    OauthRefresh,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

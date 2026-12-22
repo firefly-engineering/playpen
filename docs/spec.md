@@ -488,7 +488,29 @@ A **credential route** pairs:
 - `path_prefix`: a literal path prefix, used as a **selector** and never as access control;
 - `minter`: the minter that produces the secret;
 - `delivery`: how the phantom reaches the agent, today `{env: <NAME>}`;
-- `endpoints`: optional names of **endpoint rule sets** ([§7.6](#76-endpoint-rule-sets)).
+- `endpoints`: optional names of **endpoint rule sets** ([§7.6](#76-endpoint-rule-sets));
+- `answer`: optional, and its one value is `oauth-refresh`: what the broker **answers itself** on
+  this route rather than forwarding ([ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)). Any other value is refused
+  (`refusal.policy.type`, naming where the route wrote it).
+
+**An answered route is otherwise ordinary**: the same host, prefix, minter and delivery, the same
+ambiguity rules, the same place in the route table and in `playpen explain`. On it, a request that
+is an OAuth 2.0 refresh grant ([RFC 6749 §6](https://www.rfc-editor.org/rfc/rfc6749#section-6))
+presenting the session phantom is answered by the broker and **never goes upstream**:
+
+- **What is answered.** A body declared `application/x-www-form-urlencoded`, framed by a
+  `Content-Length` of at most 64 KiB, which parses as a form with exactly one
+  `grant_type=refresh_token` and exactly one `refresh_token` equal to the session phantom.
+- **The answer.** `200`, JSON: `access_token` is the session phantom, `token_type` is `Bearer`, and
+  `expires_in` is the whole seconds until the route's minted credential expires. Nothing else is
+  returned. Where the credential has **lapsed** ([§7.2](#72-minters)), or its expiry has passed or
+  cannot be read, the answer is the same with `expires_in` of 60: a failed re-mint is not a
+  refusal, and the provider's `401` on the API host stands.
+- **Everything else on the route is forwarded exactly as on any route**, body byte for byte:
+  another grant type, a refresh token that is not the phantom, another content type, a chunked or
+  larger body. A body the broker read and did not answer goes upstream as it came.
+- It is RFC 6749's protocol, never a provider's fields. The real access token is minted outside by
+  the route's minter, as for every route.
 
 The proxy matches a request against **host plus literal path prefix**. Because forges and most
 SaaS APIs carry the org in the path, this keeps two workspaces' credentials distinct *in use*,
@@ -600,6 +622,13 @@ a header that carries the phantom is handled as follows:
 A header that does not carry the phantom is forwarded byte for byte, and the phantom never goes
 upstream.
 
+**On an answered route the phantom may be presented in a body**, as the `refresh_token` of a
+refresh grant ([§7.1](#71-credential-route), [ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)). The broker
+answers that request itself and hands the phantom back as the access token, so the agent keeps
+only a phantom and **the phantom is never forwarded upstream there**. The broker never logs the
+answer, and the run record does not hold the phantom. Anywhere else a body is forwarded verbatim,
+and a phantom in it goes upstream ([§18](#18-named-residuals)).
+
 ### 7.4 Attachment
 
 - A **workspace** route is for a credential that minimizes to that workspace's forge scope. The
@@ -612,9 +641,16 @@ upstream.
 
 The operator logs the agent in **natively, outside the boundary**, where the browser is. A
 minter then reads the host's own store: the Keychain on macOS, or the agent's credential file
-on Linux. There is no capture, no interception of a token endpoint, and no playpen-owned token
-store ([ADR 0018](adr/0018-playpen-authenticates-outside-the-boundary.md), amended by
-[#33](https://github.com/firefly-engineering/playpen/issues/33)).
+on Linux. There is no capture and no playpen-owned token store
+([ADR 0018](adr/0018-playpen-authenticates-outside-the-boundary.md), amended by
+[#33](https://github.com/firefly-engineering/playpen/issues/33) and by
+[ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)).
+
+- **A token endpoint is intercepted only where a route answers it.** On a route with
+  `answer: oauth-refresh` ([§7.1](#71-credential-route)), a refresh grant presenting the phantom is
+  answered by the broker with the phantom. The broker reads that one request body and writes one
+  response: it never reads a response from the token endpoint, and holds no token it did not get
+  from a minter. Every other request to a token endpoint is forwarded untouched.
 
 - **The reference minter for Anthropic is a keystore lookup of the dedicated, non-refreshing
   grant** that `claude setup-token` mints: one year long, scoped `user:inference`, and stored in
@@ -1595,7 +1631,8 @@ reads it back out, and a surface whose job is to state facts must not report a c
 
 1. the **selection trace**;
 2. the resolved **capability set**: paths, network, environment and injected argv;
-3. the resolved **route table**, including endpoint rule sets, with fragment provenance, where the
+3. the resolved **route table**, including endpoint rule sets and what a route answers
+   ([§7.1](#71-credential-route)), with fragment provenance, where the
    broker's upstream roots would come from — naming which of `SSL_CERT_FILE` / `SSL_CERT_DIR` is
    set, or the platform search, and absent where no route resolves
    ([ADR 0030](adr/0030-the-hosts-own-trust-store-is-what-the-host-says-it-is.md),
@@ -2180,6 +2217,12 @@ exactly the information both ledgers exist to carry.
     Left open because the alternative is the agent run unconfined, holding the same login beside
     everything else in the home. It closes per kind when the broker gains a phantom path
     ([#189](https://github.com/firefly-engineering/playpen/issues/189) for `agy`).
+16. **A phantom in a request body goes upstream where no answered route claims it.** The broker
+    substitutes the phantom in headers only, and forwards every body verbatim except a refresh
+    grant on a route that answers it ([§7.1](#71-credential-route), [ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)).
+    An agent that presents the phantom in a body anywhere else hands it to that destination, which
+    then holds a token that spends this run's routes for as long as the run lasts. Left open because
+    substituting in bodies at large means reading every body's format.
 
 ---
 
@@ -2235,7 +2278,8 @@ establish during implementation. The wayfinding map closed with them handed off 
   request by the token's *content*, sending only a token holding `sk-ant-oat` as
   `Authorization: Bearer`, so the opaque phantom in `ANTHROPIC_OAUTH_TOKEN` goes out as
   `x-api-key` and the minted OAuth token is refused there. `L-omp` configures omp's own
-  OAuth-shaped provider to pass.
+  OAuth-shaped provider to pass. An answered route ([§7.1](#71-credential-route)) does not settle
+  it: the answer hands the agent the phantom, never a credential of another shape.
 
 **Needs a confined run or CI:**
 
