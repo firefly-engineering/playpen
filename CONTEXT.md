@@ -154,6 +154,9 @@ current token and never refreshes. A minter that refreshes a shared single-use l
 writing it back logs the host out, so playpen ships none for such a login. Where the refresh token
 is not single-use, a minter may have the host's own agent refresh and then read its store.
 
+playpen's reference minters are `playpen-minter-anthropic`, which only reads, and
+`playpen-minter-agy`, which has the host's own `agy` refresh its login and then reads its store.
+
 ## Credential route
 
 The pairing of a destination — a host plus a literal path prefix — with the credential to

@@ -56,9 +56,10 @@ pub struct Policy {
 ///
 /// **Never declare a minter that refreshes a login it shares with the host.** Anthropic refresh
 /// tokens are single-use, so a minter that refreshes without writing back logs the host out within
-/// one access-token lifetime ([spec §7.5]). playpen ships no refreshing minter: its reference
-/// minters, `playpen-minter-anthropic setup-token` and `playpen-minter-anthropic host-login`, only
-/// read.
+/// one access-token lifetime ([spec §7.5]). playpen ships no refreshing minter for such a login:
+/// `playpen-minter-anthropic setup-token` and `playpen-minter-anthropic host-login` only read.
+/// Google's refresh tokens are not single-use, so `playpen-minter-agy` has the host's own `agy`
+/// refresh its login, then reads the host's store.
 ///
 /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
 /// [spec §7.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#75-subscription-logins

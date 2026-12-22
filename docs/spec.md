@@ -651,15 +651,22 @@ on Linux. There is no capture and no playpen-owned token store
   answered by the broker with the phantom. The broker reads that one request body and writes one
   response: it never reads a response from the token endpoint, and holds no token it did not get
   from a minter. Every other request to a token endpoint is forwarded untouched.
-
 - **The reference minter for Anthropic is a keystore lookup of the dedicated, non-refreshing
   grant** that `claude setup-token` mints: one year long, scoped `user:inference`, and stored in
   the operator's own keystore item. It serves any kind run against Anthropic.
 - **The fallback** is a read-only minter that returns the host login's current access token and
   never refreshes.
-- **playpen ships no refreshing minter.** Anthropic refresh tokens are single-use, so a refresh
-  that does not write back logs the host out within one access-token lifetime. A warning to that
-  effect ships with the minter interface.
+- **playpen ships no refreshing minter for a login whose refresh token is single-use.**
+  Anthropic's are, so a refresh that does not write back logs the host out within one
+  access-token lifetime. A warning to that effect ships with the minter interface. Where the
+  refresh token is not single-use, a minter may have the host's own agent refresh and then read
+  its store ([ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)).
+- **The reference minter for agy, `playpen-minter-agy`, refreshes.** It returns the current access
+  token of the host's own agy login, from agy's Keychain item on macOS; where agy keeps it on Linux
+  is not known, so there it reads only a file it is named. When the token expires within a margin
+  (10 minutes by default), it runs the host's `agy usage --json`, which refreshes the login and
+  saves it once inside agy's own, narrower threshold, then reads the store again. It holds no
+  client secret. Google's refresh token is not single-use.
 - A profile with no route for the agent's own model API still launches, and the agent gets the
   provider's `401`.
 - **A kind the broker has no phantom path for is logged in confined.** The operator runs its own

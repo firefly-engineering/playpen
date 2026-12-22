@@ -133,9 +133,9 @@ Both channels install `playpen-minter-anthropic` beside `playpen`: the reference
 Anthropic ([spec §7.5](spec.md#75-subscription-logins)). playpen models no service, so it never
 runs one on its own: a policy names it in `minters`, and a credential route names the minter.
 
-> **Never declare a minter that refreshes the host's login.** Anthropic refresh tokens are
-> single-use, so a minter that refreshes without writing back logs the host out within one
-> access-token lifetime. playpen ships no refreshing minter; both of these only read.
+> **Never declare a minter that refreshes the host's Anthropic login.** Anthropic refresh tokens
+> are single-use, so a minter that refreshes without writing back logs the host out within one
+> access-token lifetime. Both of these only read.
 
 The reference minter is a lookup of the dedicated grant `claude setup-token` mints: one year long,
 scoped `user:inference`, with no refresh token. Mint it outside the boundary, then store it in
@@ -174,3 +174,46 @@ profiles:
 `--service <name>` names a Keychain item and `--file <path>` a file, on either platform. On macOS
 with `CLAUDE_CONFIG_DIR` set, Claude Code adds a hash of that directory to its item's name, so
 `host-login` needs `--service` naming it.
+
+## Minter for agy
+
+Both channels also install `playpen-minter-agy`, the reference minter for agy's Google login
+([spec §7.5](spec.md#75-subscription-logins)). Log agy in on the host, natively, outside the
+boundary:
+
+```sh
+agy login
+```
+
+The minter returns that login's current access token, read from agy's own Keychain item (service
+`gemini`, account `antigravity`) on macOS. **It refreshes**: when the token expires within
+`--margin` seconds (default 600), it runs the host's own `agy usage --json` and reads the item again.
+agy refreshes and saves its login only inside a threshold of its own, narrower than the margin
+(measured on agy 1.6.0: not with 9 minutes left, but with 85 seconds), so an early run returns the
+same token and playpen's renewal comes back for it. Google's refresh token is not single-use, so the
+host stays logged in. The minter holds no client secret, and never makes the exchange itself.
+
+```yaml
+minters:
+  agy:
+    command: [playpen-minter-agy]
+profiles:
+  firefly:
+    credentials:
+      - host: daily-cloudcode-pa.googleapis.com
+        path_prefix: /
+        minter: agy
+        delivery: { env: AGY_TOKEN }
+```
+
+The other API hosts agy calls take the same minter. How the delivered phantom reaches agy is
+[ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)'s.
+
+`agy` is the first one on the minter's `PATH`; `--agy <path>` names another. It is given
+`--agy-timeout` seconds (default 20, below playpen's default minter timeout of 30), and the minter
+fails if it hangs or exits non-zero. A token agy did not refresh is returned with its true expiry
+while it is still good, and fails the minter once it has expired.
+
+`--service <name>` (with `--account <name>`) names a Keychain item and `--file <path>` a file, on
+either platform. Where agy keeps its login on Linux is not known, so there the minter needs
+`--file`.

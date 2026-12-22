@@ -17,15 +17,19 @@
 //! is not a second policy author. Launching without the credential would produce a run that works
 //! for ten minutes and then fails at the first push.
 //!
-//! **playpen ships no refreshing minter** ([spec §7.5]). Anthropic refresh tokens are single-use,
-//! so a minter that refreshes a login the host also holds, without writing the new refresh token
-//! back, logs the host out within one access-token lifetime. Writing back correctly means joining
-//! the host agent's private, unversioned refresh lock. The reference minters,
-//! `playpen-minter-anthropic` ([`src/bin/playpen-minter-anthropic.rs`]), read and never refresh.
+//! **playpen ships no refreshing minter for a single-use refresh token** ([spec §7.5]). Anthropic
+//! refresh tokens are single-use, so a minter that refreshes a login the host also holds, without
+//! writing the new refresh token back, logs the host out within one access-token lifetime. Writing
+//! back correctly means joining the host agent's private, unversioned refresh lock. The reference
+//! minters for Anthropic, `playpen-minter-anthropic` ([`src/bin/playpen-minter-anthropic.rs`]),
+//! read and never refresh. Google's refresh token is not single-use, so the reference minter for
+//! agy, `playpen-minter-agy` ([`src/bin/playpen-minter-agy.rs`]), has the host's own `agy`
+//! refresh its login and then reads it.
 //!
 //! [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
 //! [spec §7.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#75-subscription-logins
 //! [`src/bin/playpen-minter-anthropic.rs`]: https://github.com/firefly-engineering/playpen/blob/main/src/bin/playpen-minter-anthropic.rs
+//! [`src/bin/playpen-minter-agy.rs`]: https://github.com/firefly-engineering/playpen/blob/main/src/bin/playpen-minter-agy.rs
 //! [ADR 0008]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0008-credentials-are-minted-outside-and-only-phantoms-cross-the-boundary.md
 //! [ADR 0018]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0018-playpen-authenticates-outside-the-boundary.md
 
@@ -258,7 +262,10 @@ pub fn mint(name: &str, minter: &Minter, request: &Request) -> Result<Minted, Re
 
 /// Kill `child`'s process group, which is everything the minter started, and reap the minter. A
 /// kill that fails is dropped: the refusal it accompanies is already the outcome.
-fn kill(child: &mut Child) {
+///
+/// `child` must have been spawned with `process_group(0)`. Public so a reference minter can bound
+/// the host command it runs the same way.
+pub fn kill(child: &mut Child) {
     // `process_group(0)` made the minter its group's leader, so the group's id is its pid.
     let group = libc::pid_t::try_from(child.id()).expect("a pid fits pid_t");
     // SAFETY: a plain syscall; the group is the minter's own, and the minter is not yet reaped,
@@ -331,7 +338,7 @@ pub fn revoke(name: &str, minter: &Minter, request: &Request) -> Result<(), Stri
 }
 
 /// Wait for `child` for at most `timeout`, or `None` if it is still running when that runs out.
-fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+pub fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
