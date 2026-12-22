@@ -50,13 +50,20 @@ broker does.
 ## What this costs
 
 Credential confinement ([ADR 0020](0020-playpen-claims-credential-confinement-only.md)) is lost
-for that one credential, in three ways:
+for that one credential, in four ways:
 
 - **Readable by the whole confined tree.** The file is in the agent state directory, which the run
   grants read-write. Every process in the tree, a third-party MCP server included, can read the
   refresh token and send it to any host, since playpen confines no network.
 - **Not scoped to the run.** The token is the operator's Google login, with its full scope. It is
   shared by every run of the profile with that kind ([ADR 0021](0021-agent-state-belongs-to-the-profile.md)).
+- **Not scoped to the model API.** The login is granted
+  `https://www.googleapis.com/auth/cloud-platform` with offline access, so it acts on every Google
+  Cloud resource the account reaches. The binary embeds its OAuth client secrets, so a copied
+  refresh token works from any machine that has agy. Measured on the host login of agy 1.6.0,
+  2026-12-22 ([#189](https://github.com/firefly-engineering/playpen/issues/189#issuecomment-7957495111));
+  a login made confined was not measured, and uses the same client. An operator who wants less
+  logs agy in with an account that owns no Cloud projects.
 - **Not revoked at exit.** No minter made it, so no revoker runs. It lives as long as Google says,
   and agy rotates it on its own schedule.
 
