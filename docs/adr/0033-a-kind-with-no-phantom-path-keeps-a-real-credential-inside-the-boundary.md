@@ -31,16 +31,23 @@ filesystem confinement around it still holds.
 ([quartermaster#412](https://github.com/firefly-engineering/quartermaster/issues/412#issuecomment-7926860484),
 playpen at 79f5efea; not re-run on playpen's side):
 
-- Confined, agy's Keychain call (`/usr/bin/security`) is denied. It falls back to a file under the
-  moved `HOME`: `.gemini/antigravity-cli/antigravity-oauth-token-unified`, JSON holding an access
-  token, a refresh token and an expiry. It reads that file only when an empty
-  `.gemini/antigravity-unified-session` sits beside `.gemini/antigravity-cli`.
+- Confined, agy's Keychain call (`/usr/bin/security`) is denied. With
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` it reads its login from a file under the moved `HOME`:
+  `.gemini/antigravity-cli/antigravity-oauth-token-unified`, JSON holding an access token, a
+  refresh token and an expiry. It reads that file only when an empty
+  `.gemini/antigravity-cli/antigravity-oauth-token-unified-session` sits beside it.
 - `agy login --no-browser` run confined makes both files.
-- A phantom access token with a far expiry is never used. agy refreshes at start whatever the
-  expiry says, and sends its refresh token in the **body** of a `POST` to
-  `oauth2.googleapis.com`. A fake refresh token gets `invalid_grant`. The broker swaps a header
-  only, so it cannot stand in for the refresh token.
+- agy refreshes on expiry, on a `401` and in `agy login --status`, and sends its refresh token in
+  the **body** of a `POST` to `oauth2.googleapis.com`. A fake refresh token gets `invalid_grant`.
+  The broker swaps a header only, so it cannot stand in for the refresh token.
 - Hosts seen: `oauth2.googleapis.com` and `daily-cloudcode-pa.googleapis.com`.
+
+_Corrected by [#195](https://github.com/firefly-engineering/playpen/issues/195)
+([ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)), measured on
+agy 1.6.0 and macOS 27: the spike gave the marker as
+`.gemini/antigravity-unified-session`, which has no effect, and said agy refreshes at start
+whatever the expiry says. With a far expiry it does not refresh, and a phantom access token is
+used; without `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` a confined agy reads no file at all._
 
 **The kind table is where per-agent knowledge lives.** A policy that could ask for a real
 credential inside would make credential confinement a policy choice, for every kind. Tying the

@@ -19,6 +19,9 @@ the boundary**, in the agent state directory. The kind table names it, never a p
 it is `agy` alone. playpen still places no real secret in the environment or filesystem itself;
 for that kind's login, credential confinement does not hold._
 
+_Amended by [ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md) ([#195](https://github.com/firefly-engineering/playpen/issues/195)): `agy` gained a phantom path and left
+that exception, which has no member today._
+
 ## Why
 
 **Minting is an exchange, not a lookup, and playpen must not know which forge it is talking to.**

@@ -97,3 +97,6 @@ the real home is still denied at its real path. What changes is that one kind's 
 - _Amended by [ADR 0033](0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md) ([#188](https://github.com/firefly-engineering/playpen/issues/188)): the credential path is settled. agy's login is a real credential in the agent
   state directory, made by the operator running `agy login --no-browser` confined. The kind still
   does not wait for it._
+- _Amended by [ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md) ([#195](https://github.com/firefly-engineering/playpen/issues/195)): agy's login file in the agent state
+  directory holds the session phantom, written by the operator's launch wrapper. No real credential
+  of agy's is inside the boundary._

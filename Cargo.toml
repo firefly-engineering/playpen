@@ -69,6 +69,9 @@ landlock = "=0.4.7"
 [dev-dependencies]
 tempfile = "3"
 toml = "0.9"
+# The liveness suite reads agy's recipe out of `docs/install.md`, so the documented text is the
+# tested text: a CommonMark parser finds its fenced blocks, rather than a pattern over lines.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # The floor self-test forks, which is sound only in a single-threaded process, so this suite
 # runs outside the libtest harness.

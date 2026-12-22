@@ -193,6 +193,27 @@ agy refreshes and saves its login only inside a threshold of its own, narrower t
 same token and playpen's renewal comes back for it. Google's refresh token is not single-use, so the
 host stays logged in. The minter holds no client secret, and never makes the exchange itself.
 
+`agy` is the first one on the minter's `PATH`; `--agy <path>` names another. It is given
+`--agy-timeout` seconds (default 20, below playpen's default minter timeout of 30), and the minter
+fails if it hangs or exits non-zero. A token agy did not refresh is returned with its true expiry
+while it is still good, and fails the minter once it has expired.
+
+`--service <name>` (with `--account <name>`) names a Keychain item and `--file <path>` a file, on
+either platform. Where agy keeps its login on Linux is not known, so there the minter needs
+`--file`.
+
+### Running agy on the session phantom
+
+Confined, agy holds the session phantom and nothing real
+([ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)). A launch
+wrapper of yours writes the phantom into agy's own login file, and the broker answers the refresh
+agy makes with it. playpen writes no login file and does not know its format. The liveness suite
+runs this section's two blocks as they stand here, so the text is the tested text.
+
+The policy: the minter, a route on each of the four API hosts agy calls, and one on its token
+endpoint that the broker answers. Every route delivers the phantom in `AGY_TOKEN`, which only the
+wrapper reads.
+
 ```yaml
 minters:
   agy:
@@ -204,16 +225,67 @@ profiles:
         path_prefix: /
         minter: agy
         delivery: { env: AGY_TOKEN }
+      - host: www.googleapis.com
+        path_prefix: /oauth2/
+        minter: agy
+        delivery: { env: AGY_TOKEN }
+      - host: play.googleapis.com
+        path_prefix: /
+        minter: agy
+        delivery: { env: AGY_TOKEN }
+      - host: aicode.googleapis.com
+        path_prefix: /
+        minter: agy
+        delivery: { env: AGY_TOKEN }
+      - host: oauth2.googleapis.com
+        path_prefix: /token
+        minter: agy
+        delivery: { env: AGY_TOKEN }
+        answer: oauth-refresh
 ```
 
-The other API hosts agy calls take the same minter. How the delivered phantom reaches agy is
-[ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)'s.
+The wrapper is a POSIX `sh` script. Put it in a directory the agent cannot write, and launch it
+in agy's place: `playpen run --agent agy -- agy-phantom -p '…'`.
 
-`agy` is the first one on the minter's `PATH`; `--agy <path>` names another. It is given
-`--agy-timeout` seconds (default 20, below playpen's default minter timeout of 30), and the minter
-fails if it hangs or exits non-zero. A token agy did not refresh is returned with its true expiry
-while it is still good, and fails the minter once it has expired.
+```sh
+#!/bin/sh
+# agy-phantom: run agy confined on the session phantom (playpen's docs/install.md).
+set -eu
+phantom=${AGY_TOKEN:?the session phantom is not delivered in AGY_TOKEN}
+dir="$HOME/.gemini/antigravity-cli"
+login="$dir/antigravity-oauth-token-unified"
+umask 077
+mkdir -p "$dir"
+printf '{"token":{"access_token":"%s","token_type":"Bearer","refresh_token":"%s","expiry":"%s"},"auth_method":"consumer","unified":true}\n' \
+  "$phantom" "$phantom" "2999-01-01T00:00:00Z" >"$login"
+: >"$login-session"
+chmod 600 "$login" "$login-session"
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+exec agy "$@"
+```
 
-`--service <name>` (with `--account <name>`) names a Keychain item and `--file <path>` a file, on
-either platform. Where agy keeps its login on Linux is not known, so there the minter needs
-`--file`.
+- **It overwrites any login already in the agent state directory**, at every launch. If you
+  logged agy in confined under
+  [ADR 0033](adr/0033-a-kind-with-no-phantom-path-keeps-a-real-credential-inside-the-boundary.md)
+  (`agy login --no-browser`), that login is a real Google refresh token the whole confined tree
+  can read: remove `.gemini/antigravity-cli/antigravity-oauth-token-unified` from
+  `<state directory>/agents/<profile>/agy` ([spec §5.6](spec.md#56-agent-state-directory)) before
+  you switch. A confined `agy login` would write one again; the next launch overwrites it.
+- `HOME` inside is the agent state directory, since agy's kind moves it
+  ([spec §12](spec.md#12-the-kind-table)). The empty `-session` file beside the login and
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` are both needed: without the variable a confined agy reads
+  no file and reports itself signed out. `printf` is the shell's builtin, so the phantom is on no
+  command line.
+- The expiry is far, so agy does not refresh on its own schedule. It refreshes on a `401` and in
+  `agy login --status`, and the broker answers with the phantom and the minted credential's
+  remaining lifetime. A host agy calls with no route gets the phantom and answers `401`; the
+  refresh that follows is answered, and the rest of the run carries on. `www.googleapis.com` is
+  the exception: agy signs in through it, so without that route it starts signed out.
+- It runs the first `agy` on the search path inside the boundary, so agy's directory must be a
+  toolchain root and on `PATH`. If a shim named `agy` launches the wrapper, write agy's real path
+  on the last line, or the wrapper finds the shim.
+- **Two launches of one profile race on the login file**, which they share. A later launch can
+  rewrite it before an earlier agy has read it; that run then presents another run's phantom and
+  fails with the provider's `401`. After start there is no race: agy reads the file once
+  ([spec §18](spec.md#18-named-residuals)).
+- The file names, the variable and the hosts are agy 1.6.0's, measured on macOS 27.

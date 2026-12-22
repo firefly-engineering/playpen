@@ -141,3 +141,5 @@ literal form, and on macOS closing them is a small upstream change.
   (`agy`) keeps its own login inside the boundary, readable by the whole confined tree, not scoped
   to the run and not revoked at its end. Its credential routes, if any, keep credential
   confinement._
+- _Amended by [ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md) ([#195](https://github.com/firefly-engineering/playpen/issues/195)): `agy` gained a phantom path and
+  keeps credential confinement for every credential. No kind is qualified today._
