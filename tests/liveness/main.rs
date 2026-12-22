@@ -10,7 +10,9 @@
 //! - `PLAYPEN_LIVENESS_MINTER` names the `playpen-minter-anthropic` subcommand the task mints
 //!   with, `setup-token` or `host-login`. Unset, every row is skipped as
 //!   `skip.host.no-anthropic-minter`: which of the operator's credentials is read is theirs to say.
-//! - `HOME` is where that minter finds the operator's keystore; the agent itself gets a synthetic
+//! - `PLAYPEN_LIVENESS_AGY_LOGIN`, set to anything, lets agy's task mint from the host's own agy
+//!   login with `playpen-minter-agy`. Unset, agy's row is skipped as `skip.host.no-agy-login`.
+//! - `HOME` is where those minters find the operator's keystore; the agent itself gets a synthetic
 //!   one.
 //! - `GITHUB_ACTIONS=true` is a hosted runner.
 //!
@@ -33,7 +35,7 @@ mod run;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use row::{Fixture, Host, MINTER_ENV, Outcome, Precondition};
+use row::{AGY_LOGIN_ENV, Fixture, Host, MINTER_ENV, Outcome, Precondition};
 use rows::ROWS;
 
 fn main() {
@@ -47,6 +49,10 @@ fn main() {
             "a_hosted_runner_skips_every_row_by_the_suites_name",
             a_hosted_runner_skips_every_row_by_the_suites_name,
         ),
+        (
+            "the_agy_recipe_on_the_install_page_is_a_policy_playpen_accepts",
+            the_agy_recipe_on_the_install_page_is_a_policy_playpen_accepts,
+        ),
     ];
     for (name, check) in checks {
         check();
@@ -59,6 +65,7 @@ fn main() {
         path: var("PATH"),
         hosted_ci: var("GITHUB_ACTIONS").is_some_and(|value| value == "true"),
         minter: var(MINTER_ENV).and_then(|value| value.into_string().ok()),
+        agy_login: var(AGY_LOGIN_ENV).is_some_and(|value| !value.is_empty()),
     };
     let outcomes = run::run_on(ROWS, &host);
     for (row, outcome) in ROWS.iter().zip(&outcomes) {
@@ -119,6 +126,7 @@ fn a_hosted_runner_skips_every_row_by_the_suites_name() {
         path: Some(PathBuf::from(common::os_bin("sh")).into_os_string()),
         hosted_ci: true,
         minter: Some("host-login".into()),
+        agy_login: true,
     };
     let outcomes = run::run_on(ROWS, &host);
     assert_eq!(
@@ -128,5 +136,54 @@ fn a_hosted_runner_skips_every_row_by_the_suites_name() {
     assert_eq!(
         Precondition::OffHostedCi.skip(),
         "skip.suite.liveness-not-on-ci"
+    );
+}
+
+/// agy's recipe is read from `docs/install.md` by `L-agy`, which only an operator's host runs, so
+/// the page is checked here on every host: one minter, a wrapper for `sh`, exactly one route the
+/// broker answers, and a policy around them that `playpen check` accepts.
+fn the_agy_recipe_on_the_install_page_is_a_policy_playpen_accepts() {
+    let recipe = live::recipe().expect("docs/install.md states agy's recipe");
+    assert!(
+        recipe.wrapper.starts_with("#!/bin/sh\n"),
+        "{}",
+        recipe.wrapper
+    );
+    let answered: Vec<_> = recipe
+        .routes
+        .iter()
+        .filter(|route| {
+            serde_json::from_value(route["answer"].clone()).ok()
+                == Some(playpen::policy::Answer::OauthRefresh)
+        })
+        .collect();
+    assert_eq!(answered.len(), 1, "{:?}", recipe.routes);
+
+    let fixture = common::Fixture::new();
+    let (name, args) = &recipe.minter;
+    let mut command = vec![serde_json::Value::from(live::RECIPE_MINTER)];
+    command.extend(args.iter().cloned().map(serde_json::Value::from));
+    let policy = fixture.policy_named(
+        "recipe.json",
+        &serde_json::json!({
+            "version": 1,
+            "workspaces": {"w": {"roots": [{"path": fixture.root(), "mode": "readwrite"}]}},
+            "minters": {name: {"command": command}},
+            "profiles": {"p": {
+                "workspaces": ["w"],
+                "toolchain": [],
+                "credentials": recipe.routes,
+            }},
+        }),
+    );
+    let output = fixture
+        .playpen(&["check", "--no-filesystem", "--policy"])
+        .arg(&policy)
+        .output()
+        .expect("run playpen check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

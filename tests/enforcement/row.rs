@@ -155,6 +155,11 @@ pub enum Precondition {
     /// `host-login` reads their own login, and never one the suite makes for them.
     #[allow(dead_code)] // constructed by the liveness suite, which shares this form
     AnthropicMinter,
+    /// The operator let the suite read their host's own agy login ([`AGY_LOGIN_ENV`]), which
+    /// `playpen-minter-agy` mints from and may have the host's `agy` refresh: theirs to allow,
+    /// and never probed for without it.
+    #[allow(dead_code)] // constructed by the liveness suite, which shares this form
+    AgyLogin,
 }
 
 /// The variable naming the subcommand of `playpen-minter-anthropic` a liveness task mints with:
@@ -163,6 +168,13 @@ pub enum Precondition {
 /// [spec §7.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#75-subscription-logins
 #[allow(dead_code)] // read by the liveness suite's `main`
 pub const MINTER_ENV: &str = "PLAYPEN_LIVENESS_MINTER";
+
+/// The variable that, set to anything, lets agy's liveness task mint from the host's own agy
+/// login through `playpen-minter-agy` ([spec §7.5]). Read once, in `main`.
+///
+/// [spec §7.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#75-subscription-logins
+#[allow(dead_code)] // read by the liveness suite's `main`
+pub const AGY_LOGIN_ENV: &str = "PLAYPEN_LIVENESS_AGY_LOGIN";
 
 /// What a runner reads of its own environment, once, in `main`, and hands to the rows: nothing
 /// below it reads the environment ([#134](https://github.com/firefly-engineering/playpen/issues/134)).
@@ -176,6 +188,8 @@ pub struct Host {
     pub hosted_ci: bool,
     /// [`MINTER_ENV`], where it names anything.
     pub minter: Option<String>,
+    /// [`AGY_LOGIN_ENV`] is set to anything.
+    pub agy_login: bool,
 }
 
 impl Host {
@@ -186,6 +200,7 @@ impl Host {
             path: None,
             hosted_ci: false,
             minter: None,
+            agy_login: false,
         }
     }
 
@@ -244,6 +259,7 @@ impl Precondition {
             Precondition::Agent(Agent::Omp) => "skip.host.no-omp",
             Precondition::Agent(Agent::Agy) => "skip.host.no-agy",
             Precondition::AnthropicMinter => "skip.host.no-anthropic-minter",
+            Precondition::AgyLogin => "skip.host.no-agy-login",
         }
     }
 
@@ -271,6 +287,7 @@ impl Precondition {
             Precondition::OffHostedCi => !host.hosted_ci,
             Precondition::Agent(agent) => host.find(agent.kind().name).is_some(),
             Precondition::AnthropicMinter => host.minter.as_deref().is_some_and(|m| !m.is_empty()),
+            Precondition::AgyLogin => host.agy_login,
         }
     }
 }

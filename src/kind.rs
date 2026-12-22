@@ -144,15 +144,18 @@ pub const KINDS: &[Kind] = &[
         // ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
         redirect: HOME,
         // antigravity 1.6.0's `agents`, confined, starts no sandbox; its terminal sandbox is
-        // opt-in (`--sandbox`, or its own settings), per its help and changelog. A tool call
-        // confined needs the operator's own login in the agent state directory (ADR 0033).
+        // opt-in (`--sandbox`, or its own settings), per its help and changelog. A shell command
+        // in a confined `-p` run, on the session phantom, needed none
+        // ([#195](https://github.com/firefly-engineering/playpen/issues/195)).
         suppression: &[],
         // antigravity 1.6.0's `agents`, confined under `--trace-denials`, wrote nothing outside
         // `HOME` and the run scratch.
         scratch: &[],
-        // No route: the broker has no phantom path for agy
-        // ([#189](https://github.com/firefly-engineering/playpen/issues/189)), so its login is a
-        // real credential inside the boundary (ADR 0033).
+        // antigravity 1.6.0 is a Go binary that honours `HTTPS_PROXY`: confined, its model traffic
+        // reached the broker's routes with nothing of its own set. Its credential is the session
+        // phantom, which an operator's launch wrapper writes into its login file; the routes are
+        // policy, so nothing of it is in this table (ADR 0034,
+        // [#195](https://github.com/firefly-engineering/playpen/issues/195)).
         proxy: &[],
         // Confined, `agy agents` made its state under the moved `HOME`'s `.gemini` and reached
         // nothing under the real one.

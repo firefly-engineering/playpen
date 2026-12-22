@@ -24,9 +24,13 @@ const fn live(agent: Agent) -> Platform {
                 Precondition::Agent(Agent::Omp),
                 Precondition::AnthropicMinter,
             ],
-            // No credential path yet, so no task and no minter: the trivial leg alone
-            // ([#177](https://github.com/firefly-engineering/playpen/issues/177)).
-            Agent::Agy => &[Precondition::OffHostedCi, Precondition::Agent(Agent::Agy)],
+            // The task mints from the host's own agy login, on the recipe in `docs/install.md`
+            // ([#195](https://github.com/firefly-engineering/playpen/issues/195)).
+            Agent::Agy => &[
+                Precondition::OffHostedCi,
+                Precondition::Agent(Agent::Agy),
+                Precondition::AgyLogin,
+            ],
         },
     }
 }
@@ -57,6 +61,11 @@ pub const ROWS: &[Row] = &[
         fixture: Fixture::Agent,
         action: Action::Live(Agent::Agy),
         expected: Expected::Succeeds,
-        from: &[Decision::Adr(31), Decision::Issue(177)],
+        from: &[
+            Decision::Adr(31),
+            Decision::Issue(177),
+            Decision::Adr(34),
+            Decision::Issue(195),
+        ],
     },
 ];
