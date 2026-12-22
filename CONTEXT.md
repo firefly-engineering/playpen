@@ -151,7 +151,8 @@ residual**.
 Chosen per **provider**, never per **kind**. Where the provider offers a dedicated grant that
 does not refresh, the minter is a keystore lookup of it; otherwise it reads the host login's
 current token and never refreshes. A minter that refreshes a shared single-use login without
-writing it back logs the host out, so playpen ships none.
+writing it back logs the host out, so playpen ships none for such a login. Where the refresh token
+is not single-use, a minter may have the host's own agent refresh and then read its store.
 
 ## Credential route
 
@@ -166,6 +167,11 @@ and to the **profile** otherwise. Both resolve into one table, provenance retain
 
 May reference **endpoint rule sets**. Its own path prefix is a *selector* and never access
 control — the selector's job ends when the route is chosen.
+
+May be one the **proxy** *answers*: on a route so marked, an OAuth refresh grant that presents the
+**session phantom** gets the phantom back as its access token and never goes upstream. It is how
+an agent that refreshes its own login keeps only a phantom. The route is otherwise ordinary; the
+credential behind it is still a **minter**'s.
 
 ## Endpoint rule set
 

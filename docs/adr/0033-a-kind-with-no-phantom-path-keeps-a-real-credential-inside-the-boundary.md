@@ -4,6 +4,9 @@
 [ADR 0018](0018-playpen-authenticates-outside-the-boundary.md) and
 [ADR 0020](0020-playpen-claims-credential-confinement-only.md).*
 
+_Amended by [ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md) ([#189](https://github.com/firefly-engineering/playpen/issues/189)): `agy` gains a phantom path and
+**leaves this exception** once that work lands. The rule stays, with no member._
+
 A **phantom** stays the preferred form of every credential. Where the broker has **no phantom
 path** for a kind, that kind's own login may sit **inside the boundary**, as a real credential in
 the agent state directory. The exception is **per kind**: the kind table names it, and a policy
