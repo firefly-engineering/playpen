@@ -15,7 +15,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # What a pull request touches decides which jobs it pays for. A push to main runs everything:
+  # that history is what releases are cut from.
+  changes:
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      check: ${{ steps.sort.outputs.check }}
+      nix: ${{ steps.sort.outputs.nix }}
+    steps:
+      - name: Sort the changed files
+        id: sort
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        run: |
+          check=true nix=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            check=false nix=false
+            files=$(gh api --paginate "$FILES" --jq '.[] | .filename, (.previous_filename // empty)')
+            while IFS= read -r file; do
+              case "$file" in
+                # Compiled into the enforcement and liveness tests, which run its recipes.
+                docs/install.md) check=true ;;
+                # Prose nothing builds from: the Nix package's fileset names no Markdown.
+                *.md | research/*) ;;
+                *) check=true nix=true ;;
+              esac
+            done <<EOF
+          $files
+          EOF
+          fi
+          echo "check=$check" >> "$GITHUB_OUTPUT"
+          echo "nix=$nix" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
     # GitHub's default job timeout is 360 minutes, and a macOS minute bills at ten times a Linux
     # one, so one wedged `cargo test` on macOS costs 60 hours of quota before anything reaps it.
     # A green run here is two to four minutes; 20 absorbs a cold cache and still fails fast
@@ -47,6 +85,8 @@ jobs:
   # The dev shell takes its Rust version from rust-toolchain.toml; evaluating it on every system
   # fails if toolbox does not ship that version, so the two can never drift apart unnoticed.
   flake:
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
     # Evaluation is seconds; 10 is slack for a cold Nix download, not a budget to grow into.
     timeout-minutes: 10
     runs-on: ubuntu-24.04
@@ -63,6 +103,8 @@ jobs:
   # The Nix module's checks (nix/checks.nix): each tier emits a policy playpen accepts, and a
   # policy playpen would refuse fails the build. macOS too, because the ceiling check is macOS's.
   module:
+    needs: changes
+    if: needs.changes.outputs.nix == 'true'
     # Building playpen from a cold store is the bulk of it, a few minutes per OS.
     timeout-minutes: 30
     strategy:
