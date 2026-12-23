@@ -165,6 +165,39 @@ directory, `xcrun --show-sdk-path` prints the SDK, `cc` builds a test file and `
   `/Library/Developer/CommandLineTools` (`xcode-select -p` prints it), do not assume these two
   grants are the right ones.
 
+## Tools on a routed host
+
+playpen terminates TLS for a host a credential route names, so a client inside the boundary has to
+trust the run's own certificate authority. Where a route resolves, playpen says so under two names:
+`SSL_CERT_FILE`, a bundle of the host's roots and that authority, and `NODE_EXTRA_CA_CERTS`, the
+authority alone. It writes no tool-specific name
+([spec §9.2](spec.md#92-set-entries)).
+
+Measured on macOS 27.2, confined, against a routed host, with nothing but playpen's own
+environment:
+
+| Tool | Reaches a routed host | What it needs |
+|---|---|---|
+| `/usr/bin/curl`, curl 8.21.0 and git 2.55.0 from Nix, wget 1.25.0, gh 2.101.0 from Nix, uv, npm, node 26.15.1, bun 1.5.0 | yes | nothing |
+| cargo 1.98.1, which links the system libcurl | with a name of its own | `CARGO_HTTP_CAINFO`, naming the bundle |
+| pip, on Python 3.15.3 | with a name of its own | `REQUESTS_CA_BUNDLE`, naming the bundle |
+| go 1.26.5, stock | no | no variable changes it ([spec §18](spec.md#18-named-residuals)) |
+| Python `urllib` | no | no variable changes it: it refuses the certificate's shape ([#207](https://github.com/firefly-engineering/playpen/issues/207)) |
+
+Linux was not measured, for any row.
+
+For a tool that needs a name of its own, map it from `SSL_CERT_FILE` in the devshell hook or the
+wrapper that ships the tool. For cargo:
+
+```sh
+[ -z "${SSL_CERT_FILE:-}" ] || export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
+```
+
+The line has to run inside the boundary: the bundle's path is new on every run, so a value taken
+outside, or written into the policy, names the wrong file. The guard leaves the name unset where
+there is no bundle to name. The mapping for the Firefly devshells, and a Go that reads
+`SSL_CERT_FILE` on macOS, are [toolbox#10](https://github.com/firefly-engineering/toolbox/issues/10).
+
 ## Minters for Anthropic
 
 Both channels install `playpen-minter-anthropic` beside `playpen`: the reference minters for
