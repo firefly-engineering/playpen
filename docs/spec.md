@@ -1053,6 +1053,17 @@ share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-o
   by accident before — `SSL_CERT_DIR` is never written, so its default directory survived — and
   playpen still does not write `SSL_CERT_DIR`, which would paper over the openssl case and do
   nothing for the Rust one.
+- **`SSL_CERT_FILE` is the one name playpen gives that statement, and a tool's own name for it is
+  its environment's to map.** A tool that reads neither variable of the pair, as `cargo` reading
+  the system libcurl and `pip` do not, fails on a routed host until whatever ships the tool gives
+  it the value under its own name: a devshell's hook, a tool's wrapper, or the command the profile
+  is launched with. The mapping runs inside the boundary, where it reads `$SSL_CERT_FILE`, because
+  the bundle's path is new on every run and no profile can name it. playpen writes no
+  tool-specific name: which tools need which name is knowledge about tools, which the environment
+  that ships them has, and the same mapping is right behind any TLS-intercepting proxy, so it is
+  not playpen's to carry. The measured tools are in
+  [Installing playpen](install.md#tools-on-a-routed-host), and a client that no name reaches is a
+  residual ([§18](#18-named-residuals)).
 - **`NODE_USE_ENV_PROXY=1`** makes Node-written stdio MCP servers, and children on Bun ≥ 1.4.0,
   proxy their `node:http` and `fetch` traffic. Without it they go direct, bypass the broker, and
   fail to authenticate, while the agent itself works
@@ -2260,6 +2271,14 @@ exactly the information both ledgers exist to carry.
     and the provider answers `401`. It fails closed, and after start there is no race, since agy
     reads the file once. Left open because closing it means playpen writing the file, which needs
     its format ([ADR 0034](adr/0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md)).
+18. **A client that verifies only through the platform's trust store cannot reach a routed host.**
+    Stock Go on macOS is one: a routed host fails with `x509: certificate signed by unknown
+    authority` with `SSL_CERT_FILE` set or unset, so nothing playpen writes changes it. An unrouted
+    host works, being tunnelled rather than terminated ([§6.2](#62-the-broker)), and so does a Go
+    program that reads `SSL_CERT_FILE` itself, as `gh` does. Left open because both ways of closing
+    it cost more than it does: trusting the session CA in the host's Keychain would make the whole
+    host trust a key the supervisor holds, and reaching into the client's own verification would
+    mean injecting into a child's process, and playpen injects nothing into one.
 
 ---
 
