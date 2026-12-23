@@ -771,6 +771,12 @@ fn destination() -> Result<Destination, String> {
     let mut root_params =
         rcgen::CertificateParams::new(Vec::new()).map_err(|e| failed("describe a root", e))?;
     root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    // A name of its own: rcgen gives every certificate one default name, and a leaf whose issuer
+    // is its own subject reads as self-signed to OpenSSL and LibreSSL, which then never look for
+    // the root (rustls matches on the key and does not care).
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "playpen suite destination root");
     let root = root_params
         .self_signed(&root_key)
         .map_err(|e| failed("sign a root", e))?;
