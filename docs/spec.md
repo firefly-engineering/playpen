@@ -911,7 +911,8 @@ Supervisor-held descriptors (lock files, the listener) stay in the parent.
   `/etc/profiles/per-user/<user>/bin`, `~/.nix-profile/bin` or `/opt/homebrew/bin`, which are not
   toolchain roots and cannot be ([§8.3](#83-toolchain)). On macOS the lookup fails: `go`, `gh`,
   `jj` and `nix` were "command not found" with their store paths granted, and `git` resolved to
-  `/usr/bin/git`, the Xcode stub, which fails. On Linux the lookup succeeds, because Landlock gates
+  `/usr/bin/git`, the Xcode stub, which fails
+  ([what it needs](install.md#apples-developer-tools-on-macos)). On Linux the lookup succeeds, because Landlock gates
   what a path resolves to and never the walk to it, and the `exec` then fails `EACCES`: the
   profile's link points at a store path outside the closure. The fix is for the profile to set
   `PATH` to the `bin` directories of the packages it declares; on Nix, `lib.makeBinPath` of the
