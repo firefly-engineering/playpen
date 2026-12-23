@@ -131,6 +131,9 @@
                 reg.just.versions.${reg.just.default}
                 # The job-control row's shell, run outside the boundary by the harness itself.
                 pkgs.dash
+                # The strict verifier a test holds the broker's certificates to. macOS's own `openssl`
+                # is LibreSSL, which is not strict enough.
+                pkgs.openssl
               ];
             }
             # The suite's canary has to be a binary the bare floor alone can run. On Linux the

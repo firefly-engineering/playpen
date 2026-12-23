@@ -603,6 +603,10 @@ impl Ca {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, host);
+        // RFC 5280 requires it of a certificate another issued, and a strict verifier, which Python's
+        // default context is since 3.13, refuses a leaf without it. The CA already carries what is
+        // asked of it: rcgen writes its key identifier, and marks its constraints and usage critical.
+        params.use_authority_key_identifier_extension = true;
         let certificate = params.signed_by(&key, &self.issuer)?;
         let leaf = Arc::new(Leaf {
             // The CA beside the leaf, so a client that was given the certificate to trust can
@@ -3161,6 +3165,66 @@ mod tests {
         let again = first.leaf("api.github.com").expect("the same leaf");
         assert!(Arc::ptr_eq(&leaf, &again));
         assert_eq!(leaf.chain.len(), 2, "the leaf is served with its CA");
+    }
+
+    /// An OpenSSL to verify with. LibreSSL answers to the same name and takes `-x509_strict`, but
+    /// accepts what OpenSSL refuses, so the version line decides. Homebrew's is keg-only, hence the
+    /// two paths.
+    fn openssl() -> &'static str {
+        [
+            "openssl",
+            "/opt/homebrew/opt/openssl@3/bin/openssl",
+            "/usr/local/opt/openssl@3/bin/openssl",
+        ]
+        .into_iter()
+        .find(|at| {
+            std::process::Command::new(at)
+                .arg("version")
+                .output()
+                .is_ok_and(|out| out.stdout.starts_with(b"OpenSSL "))
+        })
+        .expect("this test needs OpenSSL, and LibreSSL will not do")
+    }
+
+    /// A client may verify strictly, as Python does by default since 3.13, and then RFC 5280's
+    /// requirements of the certificates are requirements of ours ([#207]). OpenSSL is the
+    /// reference for that reading.
+    ///
+    /// [#207]: https://github.com/firefly-engineering/playpen/issues/207
+    #[test]
+    fn a_minted_leaf_satisfies_a_strict_verifier() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let session = ca().expect("a session CA");
+        let trusted = dir.path().join(CA_FILE);
+        session.write(&trusted).expect("written");
+        let strict = |der: &CertificateDer<'static>| {
+            let at = dir.path().join("leaf.pem");
+            std::fs::write(&at, encode_roots(std::slice::from_ref(der))).expect("a PEM file");
+            std::process::Command::new(openssl())
+                .args(["verify", "-x509_strict", "-purpose", "sslserver"])
+                .args(["-verify_hostname", "api.github.com", "-trusted"])
+                .args([&trusted, &at])
+                .output()
+                .expect("openssl ran")
+        };
+
+        let leaf = session.leaf("api.github.com").expect("a leaf");
+        let verdict = strict(&leaf.chain[0]);
+        assert!(
+            verdict.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verdict.stderr)
+        );
+
+        // The control: a leaf of the same CA with no Authority Key Identifier is refused, so the
+        // pass above came from a verifier that looks.
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let bare = rcgen::CertificateParams::new(vec!["api.github.com".to_owned()])
+            .expect("params")
+            .signed_by(&key, &session.issuer)
+            .expect("a leaf");
+        let verdict = strict(bare.der());
+        assert!(!verdict.status.success(), "the verifier is not strict");
     }
 
     /// A phantom is this run's own, and never shown.

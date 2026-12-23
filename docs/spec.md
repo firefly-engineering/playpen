@@ -421,6 +421,8 @@ The **proxy** exists **iff at least one credential route resolves**. When it exi
   again into a **trust bundle** there after the host's own roots. `NODE_EXTRA_CA_CERTS` names the
   bare certificate and `SSL_CERT_FILE` names the bundle, because only the first of those two
   variables is additive ([§9.2](#92-set-entries)).
+- **A strict verifier accepts what the broker mints.** A client may hold the leaf to RFC 5280, as
+  Python's default TLS context does since 3.13, so the CA and every leaf carry what that requires.
 - **The upstream store and the child's bundle are one read.** The roots the broker verifies
   destinations against are read once per launch, and the bundle's host half is built from that same
   read, so a run whose supervisor was pointed at a different store
