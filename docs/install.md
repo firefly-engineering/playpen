@@ -127,6 +127,44 @@ playpen check
 Without `--no-filesystem` this also checks that every root, exclusion and shim target exists on
 this host.
 
+## Apple's developer tools on macOS
+
+The floor holds no developer tools. `/usr/bin/git`, `/usr/bin/cc` and `/usr/bin/xcrun` are stubs
+that find the real tool in the active developer directory, so with no grant they report that no
+developer tools were found, and nothing can link against the macOS SDK. Where that directory is
+Xcode's, grant both of these under the profile's `toolchain:`, Homebrew host or not:
+
+```yaml
+version: 1
+profiles:
+  firefly:
+    workspaces: []
+    toolchain:
+      - { path: /Applications/Xcode.app }
+      - { path: /Library/Preferences/com.apple.dt.Xcode.plist }
+```
+
+Add the two roots to the profile you already have.
+
+| Grant | What it is for | Without it |
+|---|---|---|
+| `/Applications/Xcode.app` | the tools and the SDK | the stubs report that no developer tools were found |
+| `/Library/Preferences/com.apple.dt.Xcode.plist` | the host's record that the Xcode license was accepted | the tools stop with a license-agreement error |
+
+The profile can then read and execute everything in the Xcode bundle, including anything you have
+added to it, and can read the host-wide Xcode preferences file.
+
+With both grants, on macOS 27.2 with playpen at `133702f` and Xcode.app as the active developer
+directory, `xcrun --show-sdk-path` prints the SDK, `cc` builds a test file and `git` starts.
+
+- **`git` still needs its configuration dealt with.** It stops on the host git config it cannot
+  read ([spec §8.8](spec.md#88-concrete-consequences)).
+- **`xcodebuild` warns once about `confstr` and `DARWIN_USER_CACHE_DIR`.** This is expected, and
+  it carries on.
+- **The Command Line Tools were not measured.** Where the active developer directory is
+  `/Library/Developer/CommandLineTools` (`xcode-select -p` prints it), do not assume these two
+  grants are the right ones.
+
 ## Minters for Anthropic
 
 Both channels install `playpen-minter-anthropic` beside `playpen`: the reference minters for
