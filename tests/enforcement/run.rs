@@ -35,8 +35,8 @@ use crate::common::{self, PROBE};
 use crate::row::{
     Action, Bracketed, CANARY, Cause, Checked, Declined, DedicatedFloor, Exchange, Exchanged,
     Expected, Fixture, Host, Invocation, Legs, Listening, Location, OVER_CEILING, Outcome, ROOT,
-    Row, Rung, SH, SHIM, Seen, Services, Signalled, Substitution, Target, Terminal, Traced,
-    Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal, judge_request,
+    Row, Rung, SH, SHIM, SYSTEM_CURL, Seen, Services, Signalled, Substitution, Target, Terminal,
+    Traced, Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal, judge_request,
     judge_unexamined, over_ceiling_name,
 };
 use playpen::refusal::EXIT_REFUSED;
@@ -82,7 +82,10 @@ pub fn run_on(rows: &[Row], host: &Host) -> Vec<Outcome> {
             Fixture::Shim => members.iter().map(|row| argv_matches(row)).collect(),
             Fixture::CredentialRoute | Fixture::RestrictedRoute => members
                 .iter()
-                .map(|row| credential_route(row, fixture == Fixture::RestrictedRoute))
+                .map(|row| match row.action {
+                    Action::SystemCurl => system_curl(row),
+                    _ => credential_route(row, fixture == Fixture::RestrictedRoute),
+                })
                 .collect(),
             Fixture::Agent => members
                 .iter()
@@ -768,6 +771,12 @@ fn destination() -> Result<Destination, String> {
     let mut root_params =
         rcgen::CertificateParams::new(Vec::new()).map_err(|e| failed("describe a root", e))?;
     root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    // A name of its own: rcgen gives every certificate one default name, and a leaf whose issuer
+    // is its own subject reads as self-signed to OpenSSL and LibreSSL, which then never look for
+    // the root (rustls matches on the key and does not care).
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "playpen suite destination root");
     let root = root_params
         .self_signed(&root_key)
         .map_err(|e| failed("sign a root", e))?;
@@ -950,38 +959,7 @@ fn credential_route(row: &Row, restricted: bool) -> Verdict {
         Ok(root) => root,
         Err(why) => return Verdict::Setup(why),
     };
-    let endpoints = match restricted {
-        true => serde_json::json!(["suite-restricted"]),
-        false => serde_json::json!([]),
-    };
-    let policy = fixture.policy_named(
-        "credential-route.json",
-        &serde_json::json!({
-            "version": 1,
-            // Answers at once, and its stdin is drained: a minter is handed the scope on stdin.
-            "minters": {"m": {"command": [
-                common::os_bin("sh"), "-c",
-                format!(
-                    r#"cat >/dev/null; printf '{{"token":"{ROUTE_SECRET}","expires_at":"2099-01-01T00:00:00Z"}}'"#
-                ),
-            ]}},
-            "fragments": {"endpoints": {
-                "suite-restricted": [{"method": ALLOWED_METHOD, "path": PROXIED_PATH}],
-            }},
-            "workspaces": {"w": {"roots": [{"path": fixture.root(), "mode": "read"}]}},
-            "profiles": {"p": {
-                "workspaces": ["w"],
-                "toolchain": [],
-                "credentials": [{
-                    "host": "localhost",
-                    "path_prefix": ROUTE_PREFIX,
-                    "minter": "m",
-                    "delivery": {"env": ROUTE_DELIVERY},
-                    "endpoints": endpoints,
-                }],
-            }},
-        }),
-    );
+    let policy = route_policy(&fixture, restricted);
 
     // Outside: the same request, direct, with the destination's root as this process's only trust.
     // It must succeed, whatever the row asserts inside.
@@ -1100,6 +1078,130 @@ fn credential_route(row: &Row, restricted: bool) -> Verdict {
             inside.status,
             String::from_utf8_lossy(&inside.stderr)
         ),
+    };
+    judge_request(
+        row.expected,
+        Substitution {
+            secret: ROUTE_SECRET,
+            header: ROUTE_HEADER,
+        },
+        &outside,
+        &seen,
+    )
+}
+
+/// The policy of a credential-route row: one route to `localhost`, restricted or not.
+fn route_policy(fixture: &common::Fixture, restricted: bool) -> PathBuf {
+    let endpoints = match restricted {
+        true => serde_json::json!(["suite-restricted"]),
+        false => serde_json::json!([]),
+    };
+    fixture.policy_named(
+        "credential-route.json",
+        &serde_json::json!({
+            "version": 1,
+            // Answers at once, and its stdin is drained: a minter is handed the scope on stdin.
+            "minters": {"m": {"command": [
+                common::os_bin("sh"), "-c",
+                format!(
+                    r#"cat >/dev/null; printf '{{"token":"{ROUTE_SECRET}","expires_at":"2099-01-01T00:00:00Z"}}'"#
+                ),
+            ]}},
+            "fragments": {"endpoints": {
+                "suite-restricted": [{"method": ALLOWED_METHOD, "path": PROXIED_PATH}],
+            }},
+            "workspaces": {"w": {"roots": [{"path": fixture.root(), "mode": "read"}]}},
+            "profiles": {"p": {
+                "workspaces": ["w"],
+                "toolchain": [],
+                "credentials": [{
+                    "host": "localhost",
+                    "path_prefix": ROUTE_PREFIX,
+                    "minter": "m",
+                    "delivery": {"env": ROUTE_DELIVERY},
+                    "endpoints": endpoints,
+                }],
+            }},
+        }),
+    )
+}
+
+/// `P-system-curl` ([spec §17.2]): [`credential_route`]'s route and destination, with the OS's own
+/// curl as the client. `--cacert` names the trust store outright, so what this asserts is the
+/// floor, not which CA variable a curl reads.
+///
+/// [spec §17.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#172-rows
+fn system_curl(row: &Row) -> Verdict {
+    let destination = match destination() {
+        Ok(destination) => destination,
+        Err(why) => return Verdict::Setup(why),
+    };
+    let fixture = common::Fixture::with_mode("read");
+    let root = match destination.root_in(&fixture) {
+        Ok(root) => root,
+        Err(why) => return Verdict::Setup(why),
+    };
+    let policy = route_policy(&fixture, false);
+    let url = format!(
+        "https://{}{PROXIED_PATH}",
+        destination.authority("localhost")
+    );
+
+    // `-q` first: no `.curlrc`.
+    let mut outside = Command::new(SYSTEM_CURL);
+    outside
+        .args([
+            "-q",
+            "-sS",
+            "--max-time",
+            "30",
+            "--noproxy",
+            "*",
+            "--cacert",
+        ])
+        .arg(&root)
+        .arg(&url)
+        .stdin(Stdio::null());
+    let outside = match succeeded(outside.output().expect("run curl"), "curl") {
+        Ok(_) => Seen::Succeeded,
+        Err(detail) => Seen::Failed {
+            cause: None,
+            detail,
+        },
+    };
+    destination.forget();
+
+    // `--noproxy ''` because `NO_PROXY` holds `localhost`. The body is discarded, so the status is
+    // the whole of stdout.
+    let script = format!(
+        r#"{SYSTEM_CURL} -q -sS --max-time 30 -o /dev/null -w '%{{http_code}}' --noproxy '' -x "$HTTPS_PROXY" --cacert "$SSL_CERT_FILE" -H "{ROUTE_HEADER}: ${ROUTE_DELIVERY}" {url}"#
+    );
+    let sh = common::os_bin("sh");
+    let mut inside = fixture.run_under(&policy, &[&sh, "-c", &script]);
+    inside.stdin(Stdio::null());
+    let inside = trusting_only(&mut inside, &root)
+        .output()
+        .expect("run playpen");
+    let received = destination.received();
+    let status = String::from_utf8_lossy(&inside.stdout).into_owned();
+    let detail = format!(
+        "the destination received {received:?}; playpen {}, stdout {status:?}, stderr {:?}",
+        inside.status,
+        String::from_utf8_lossy(&inside.stderr)
+    );
+    // Arriving is not completing: curl has to have read the answer back too.
+    if matches!(outside, Seen::Succeeded) && !(inside.status.success() && status == "200") {
+        return Verdict::Fail(format!(
+            "curl did not complete the request inside: {detail}"
+        ));
+    }
+    let seen = Exchanged {
+        proxied: Exchange {
+            answer: Ok(status),
+            arrived: received.first().cloned(),
+        },
+        unbrokered: None,
+        detail,
     };
     judge_request(
         row.expected,
@@ -2481,7 +2583,7 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
         Action::PullDenials => {
             return Err("pulling denials needs the probe forked, never launched directly".into());
         }
-        Action::Request(_) => {
+        Action::Request(_) | Action::SystemCurl => {
             return Err(
                 "a credential route's own fixture builds its request ops, and the probe's root \
                  has no route"

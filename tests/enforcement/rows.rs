@@ -725,6 +725,21 @@ pub const ROWS: &[Row] = &[
             Decision::Issue(139),
         ],
     },
+    // The OS's own client rather than the probe: the system libcurl reads its TLS library's config
+    // before it makes a request, and on macOS a config it may not open is fatal
+    // ([#201](https://github.com/firefly-engineering/playpen/issues/201)).
+    Row {
+        id: "P-system-curl",
+        class: Class::Positive,
+        platform: Platform {
+            requires: &[Precondition::SystemCurl],
+            ..BOTH
+        },
+        fixture: Fixture::CredentialRoute,
+        action: Action::SystemCurl,
+        expected: Expected::Authenticated,
+        from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(201)],
+    },
     // Asserted as a pair against one destination: a build that injected into everything passes
     // the bypass half alone, and one that injected into nothing passes the proxied half alone.
     Row {

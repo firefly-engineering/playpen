@@ -812,7 +812,11 @@ under `/etc` is looked up through it, so without it the floor's own `/private/et
 unreachable (a confined process reads its timezone as UTC) and an absent file such as
 `/etc/gitconfig` reads as `EPERM` rather than `ENOENT`. The grant is on the link alone: its
 target `/private/etc` is not granted, so it cannot be listed, and a file under it stays denied
-unless granted on its own ([#176](https://github.com/firefly-engineering/playpen/issues/176)). On
+unless granted on its own ([#176](https://github.com/firefly-engineering/playpen/issues/176)). It
+also includes `file-read*` under `/private/etc/ssl`, which holds OpenSSL config and public CA
+roots: the system LibreSSL, which the system libcurl uses, treats a config it may not open as
+fatal, so without the grant `/usr/bin/curl` and anything linked against that libcurl fails before
+making a request ([#201](https://github.com/firefly-engineering/playpen/issues/201)). On
 Linux it includes `/proc`, `/dev`, the loader and its cache, and `/etc/hosts`: `NO_PROXY` names
 `localhost`, and a client that honours it resolves that name itself, through glibc reading
 `/etc/hosts`; denied, the lookup falls through to a nameserver an FHS host does not run
@@ -2096,6 +2100,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-endpoint-no-leg` | negative | for that request, **no upstream leg occurred** (instrumented upstream). The denial is half of the assertion: a destination records nothing just as readily from a launch that never ran | both |
 | `P-canary` | positive | a dynamically linked OS binary exits 0 under the bare floor | both |
 | `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
+| `P-system-curl` | positive | `/usr/bin/curl`, confined, completes an HTTPS request to a routed host, which arrives authenticated: the floor holds what the system libcurl reads before it makes a request | both; skip `skip.host.no-system-curl` |
 | `P-timezone` | positive | `date +%Z` prints inside what it prints outside. A host whose zone is UTC passes it vacuously | macOS (`n/a` Linux) |
 | `P-denial-tree` | positive | a denial by a process the confined child **forked** is returned by the command `explain --run` prints; checked outside first against the log, found by the decoy's path. A log slower than a deadline is a setup failure | macOS (`n/a` Linux) |
 | `P-pty` | positive | the probe allocates a pseudo-terminal, a child it starts writes a line through the slave, and the line comes back on the master | macOS (`n/a` Linux) |

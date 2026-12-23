@@ -50,6 +50,11 @@ const PATHS: &[(&str, Scope)] = &[
     // `/bin/sh` reads its implementation choice here.
     ("/private/var/select", Scope::Subtree),
     ("/private/etc/localtime", Scope::Subtree),
+    // OpenSSL config and public CA roots, no secrets. The system LibreSSL, which the system
+    // libcurl uses, aborts on a config it may not open, so without this `/usr/bin/curl` and
+    // anything else linked against that libcurl fails before making a request
+    // ([#201](https://github.com/firefly-engineering/playpen/issues/201)).
+    ("/private/etc/ssl", Scope::Subtree),
     // The `/etc` link alone, never `/private/etc`: every path under `/etc` is looked up through
     // it, so without it `/etc/localtime` above is unreachable and an absent file reads as `EPERM`
     // ([#176](https://github.com/firefly-engineering/playpen/issues/176)).

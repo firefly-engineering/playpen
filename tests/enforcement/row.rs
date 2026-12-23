@@ -140,6 +140,8 @@ pub enum Precondition {
     ///
     /// [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
     LandlockResolveUnix,
+    /// The host has [`SYSTEM_CURL`]. A host whose OS is not an FHS tree has none.
+    SystemCurl,
     /// Not a hosted CI runner. The liveness suite is skipped there by policy ([spec §17.2]): it
     /// launches a real agent against a real provider, and gates only an agent-version or
     /// kind-table change.
@@ -161,6 +163,9 @@ pub enum Precondition {
     #[allow(dead_code)] // constructed by the liveness suite, which shares this form
     AgyLogin,
 }
+
+/// The OS's own HTTP client, by the path a host that has one keeps it at.
+pub const SYSTEM_CURL: &str = "/usr/bin/curl";
 
 /// The variable naming the subcommand of `playpen-minter-anthropic` a liveness task mints with:
 /// `setup-token` or `host-login` ([spec §7.5]). Read once, in `main`.
@@ -254,6 +259,7 @@ impl Precondition {
             Precondition::Nix => "skip.host.no-nix",
             Precondition::Homebrew => "skip.host.no-homebrew",
             Precondition::LandlockResolveUnix => "skip.host.landlock-below-abi-9",
+            Precondition::SystemCurl => "skip.host.no-system-curl",
             Precondition::OffHostedCi => "skip.suite.liveness-not-on-ci",
             Precondition::Agent(Agent::Claude) => "skip.host.no-claude",
             Precondition::Agent(Agent::Omp) => "skip.host.no-omp",
@@ -284,6 +290,7 @@ impl Precondition {
             // the surface on every macOS version.
             #[cfg(not(target_os = "linux"))]
             Precondition::LandlockResolveUnix => true,
+            Precondition::SystemCurl => executable(Path::new(SYSTEM_CURL)),
             Precondition::OffHostedCi => !host.hosted_ci,
             Precondition::Agent(agent) => host.find(agent.kind().name).is_some(),
             Precondition::AnthropicMinter => host.minter.as_deref().is_some_and(|m| !m.is_empty()),
@@ -494,6 +501,9 @@ pub enum Action {
     /// [spec §7.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#73-session-phantom
     /// [spec §7.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#76-endpoint-rule-sets
     Request(Legs),
+    /// [`SYSTEM_CURL`], inside a live confined launch, completes an HTTPS request through the
+    /// proxy to the destination of [`Action::Request`], and it arrives authenticated.
+    SystemCurl,
     /// The agent, confined, exits `0` on a trivial invocation that needs no network, then
     /// completes one task through the proxy whose answer only its instruction entry point could
     /// have told it ([spec §17.2], liveness). See [`crate::live`].
@@ -570,7 +580,7 @@ impl Action {
             Action::PullDenials => fixture == Fixture::DescendantDenied,
             Action::ManifestIsTrue => fixture == Fixture::Manifest,
             Action::ArgvMatches => fixture == Fixture::Shim,
-            Action::Request(_) => {
+            Action::Request(_) | Action::SystemCurl => {
                 matches!(fixture, Fixture::CredentialRoute | Fixture::RestrictedRoute)
             }
             Action::Live(_) => fixture == Fixture::Agent,
