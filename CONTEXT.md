@@ -73,7 +73,8 @@ _Avoid_: coarse root (for this shape), keg fragment.
 
 ## Run scratch
 
-The single ephemeral writable directory playpen provisions per run and exposes as `TMPDIR`. A
+The single ephemeral writable directory playpen provisions per run and exposes as `TMPDIR`, and as
+`TMPPREFIX` for zsh. A
 property of the run, not of a workspace, so it is not a **provisioned area** — nothing outside
 the run can refer to it. The host's own temp is unreachable. It also holds what playpen writes
 for the run and only for the run: the **manifest**, the proxy's ephemeral CA, and the **trust
@@ -289,7 +290,8 @@ cannot see. Banning the name is necessary but not sufficient; the socket itself 
 
 An environment variable playpen *writes* rather than passes. Playpen's own are mandatory
 **relative to the boundary actually built**, and their absence within that condition is a
-**refusal**: `TMPDIR`, `PLAYPEN_MANIFEST` and `PLAYPEN_ACTIVE` unconditionally; and, wherever a
+**refusal**: `TMPDIR`, `TMPPREFIX`
+(zsh's spelling of it), `PLAYPEN_MANIFEST` and `PLAYPEN_ACTIVE` unconditionally; and, wherever a
 **proxy** exists — iff a **credential route** resolves — `HTTPS_PROXY`, `NO_PROXY` (both
 spellings), `NODE_USE_ENV_PROXY`, and the CA pair `SSL_CERT_FILE` + `NODE_EXTRA_CA_CERTS`, a pair
 because two disjoint TLS stacks live inside one boundary. The pair names *two* files, because only

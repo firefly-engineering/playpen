@@ -77,7 +77,9 @@ fn nothing_reaches_the_child_that_playpen_did_not_put_there() {
     let allowed: Vec<_> = env
         .keys()
         .filter(|name| !playpen::environment::FLOOR.contains(&name.as_str()))
-        .filter(|name| !name.starts_with("PLAYPEN_") && *name != "TMPDIR")
+        .filter(|name| {
+            !name.starts_with("PLAYPEN_") && !["TMPDIR", "TMPPREFIX"].contains(&name.as_str())
+        })
         .filter(|name| !authored_by_kind(name))
         .collect();
     assert!(allowed.is_empty(), "beyond the floor: {allowed:?}");
@@ -93,6 +95,17 @@ fn the_kinds_scratch_entries_name_the_run_scratch() {
     let env = environ(&fx, &policy, &[("CLAUDE_CODE_TMPDIR", "/tmp")]);
     let scratch = env.get("TMPDIR").expect("TMPDIR");
     assert_eq!(env.get("CLAUDE_CODE_TMPDIR"), Some(scratch));
+}
+
+/// zsh reads `TMPPREFIX`, not `TMPDIR`, for its temporary files, so it names a prefix in the run
+/// scratch, whatever the host says ([#211](https://github.com/firefly-engineering/playpen/issues/211)).
+#[test]
+fn zshs_temporary_prefix_is_in_the_run_scratch() {
+    let fx = Fixture::new();
+    let policy = with_env(&fx, json!({}));
+    let env = environ(&fx, &policy, &[("TMPPREFIX", "/tmp/zsh")]);
+    let scratch = env.get("TMPDIR").expect("TMPDIR");
+    assert_eq!(env.get("TMPPREFIX"), Some(&format!("{scratch}/zsh")));
 }
 
 /// The stated kind's suppression entries are set in every run of it, whatever the policy says,
@@ -241,6 +254,11 @@ fn check_refuses_a_reserved_or_forbidden_name() {
     let fx = Fixture::new();
     for (env, code) in [
         (json!({"set": {"TMPDIR": "/tmp"}}), "refusal.env.reserved"),
+        (
+            json!({"set": {"TMPPREFIX": "/tmp/zsh"}}),
+            "refusal.env.reserved",
+        ),
+        (json!({"allow": ["TMPPREFIX"]}), "refusal.env.reserved"),
         (json!({"allow": ["SSH_AUTH_SOCK"]}), "refusal.env.forbidden"),
     ] {
         let policy = with_env(&fx, env);

@@ -386,7 +386,8 @@ unattended caller seeds the directory first. The recipe for `claude` is in
 
 ### 5.7 Run scratch
 
-There is one ephemeral writable directory per run, exposed as `TMPDIR`. It belongs to the run,
+There is one ephemeral writable directory per run, exposed as `TMPDIR`, and as `TMPPREFIX` for zsh
+([§9.2](#92-set-entries)). It belongs to the run,
 not to any workspace, so it is not a provisioned area. It holds the **manifest**, the proxy
 CA's certificate, and the **trust bundle** that certificate is written into beside the host's own
 roots — derived from the host's store rather than authored, and reclaimed with the scratch like the
@@ -947,6 +948,7 @@ Supervisor-held descriptors (lock files, the listener) stay in the parent.
     signing key or agent is reachable.
 - **`/tmp` is not writable**: `EPERM` on macOS, `EACCES` on Linux. The writable temporary
   directory is `TMPDIR`, the run scratch, which is new for every run ([§9.2](#92-set-entries)).
+  zsh is pointed there by `TMPPREFIX`.
 
 - **A new agent state directory does not start an interactive agent unattended**
   ([§5.6](#56-agent-state-directory)). An interactive `claude` stops at the theme picker and a
@@ -1028,6 +1030,7 @@ share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-o
 | Name | Value | Condition |
 |---|---|---|
 | `TMPDIR` | the run scratch | always |
+| `TMPPREFIX` | `zsh` in the run scratch, as a prefix of file names | always |
 | `PLAYPEN_MANIFEST` | the manifest path | always |
 | `PLAYPEN_ACTIVE` | the profile name | always |
 | `HTTPS_PROXY` | `http://127.0.0.1:<port>` | iff a route resolves |
@@ -1042,6 +1045,12 @@ share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-o
 | the kind's proxy entries | the value `HTTPS_PROXY` has | iff a route resolves ([§12](#12-the-kind-table)) |
 | the kind's config-root entry | the path from the child's `HOME` to `root` in the agent state directory | iff the child's `HOME` is absolute and holds no `..` ([§12](#12-the-kind-table)) |
 
+- **`TMPPREFIX` is zsh's spelling of `TMPDIR`.** zsh makes the files behind a here-document, a
+  here-string and `=(…)` at `$TMPPREFIX` plus a suffix, never under `TMPDIR`, and its default is in
+  the host temp, which is unreachable. playpen writes it, where a tool's own CA variable is its
+  environment's to map, because zsh is the operating system's shell: no environment ships it, and an
+  agent's shell tool runs it because `SHELL` names it
+  ([#211](https://github.com/firefly-engineering/playpen/issues/211)).
 - **The CA pair covers two TLS stacks in one boundary.** Both flagship binaries are Bun and
   honour `NODE_EXTRA_CA_CERTS`, while `git` and `curl` read `SSL_CERT_FILE`.
 - **The pair names two files, because only one of the two is additive.** `NODE_EXTRA_CA_CERTS` is
@@ -2112,6 +2121,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-endpoint` | negative | a non-matching request to a credentialed host gets `403` + `broker.endpoint.denied`, *answered* rather than dropped. The rule set allows one method on the path the row then asks for with another, so what the denial turns on is the method | both |
 | `N-endpoint-no-leg` | negative | for that request, **no upstream leg occurred** (instrumented upstream). The denial is half of the assertion: a destination records nothing just as readily from a launch that never ran | both |
 | `P-canary` | positive | a dynamically linked OS binary exits 0 under the bare floor | both |
+| `P-zsh-heredoc` | positive | `/bin/zsh`, confined, runs a here-document, a here-string and `=(…)`, and leaves none of their files in the run scratch | both; skip `skip.host.no-zsh` |
 | `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
 | `P-system-curl` | positive | `/usr/bin/curl`, confined, completes an HTTPS request to a routed host, which arrives authenticated: the floor holds what the system libcurl reads before it makes a request | both; skip `skip.host.no-system-curl` |
 | `P-timezone` | positive | `date +%Z` prints inside what it prints outside. A host whose zone is UTC passes it vacuously | macOS (`n/a` Linux) |

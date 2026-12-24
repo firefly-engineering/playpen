@@ -669,6 +669,8 @@ profiles:
     fn a_policy_entry_colliding_with_a_reserved_name_is_refused() {
         for (env, fragments, reserved) in [
             ("{ set: { TMPDIR: /tmp } }", "{}", "TMPDIR"),
+            ("{ set: { TMPPREFIX: /tmp/zsh } }", "{}", "TMPPREFIX"),
+            ("{ allow: [TMPPREFIX] }", "{}", "TMPPREFIX"),
             ("{ allow: [PLAYPEN_ACTIVE] }", "{}", "PLAYPEN_ACTIVE"),
             ("{ allow: [no_proxy] }", "{}", "no_proxy"),
             (
