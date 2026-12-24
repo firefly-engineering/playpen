@@ -228,6 +228,12 @@ pub fn environment(
             value: Value::Written(layout.scratch().into_os_string()),
             from: provision::FROM_SCRATCH.into(),
         },
+        // A prefix of file names rather than a directory, so nothing is created for it.
+        Var {
+            name: environment::TMPPREFIX.into(),
+            value: Value::Written(layout.scratch().join("zsh").into_os_string()),
+            from: provision::FROM_SCRATCH.into(),
+        },
         Var {
             name: environment::PLAYPEN_ACTIVE.into(),
             value: Value::Written(name.into()),

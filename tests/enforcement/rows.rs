@@ -740,6 +740,20 @@ pub const ROWS: &[Row] = &[
         expected: Expected::Authenticated,
         from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(201)],
     },
+    // zsh ignores `TMPDIR` for its own temporary files and makes them under `TMPPREFIX`, whose
+    // default is in the host temp ([#211](https://github.com/firefly-engineering/playpen/issues/211)).
+    Row {
+        id: "P-zsh-heredoc",
+        class: Class::Positive,
+        platform: Platform {
+            requires: &[Precondition::SystemZsh],
+            ..BOTH
+        },
+        fixture: Fixture::SystemShell,
+        action: Action::ZshTemporaries,
+        expected: Expected::Succeeds,
+        from: &[Decision::Adr(6), Decision::Adr(16), Decision::Issue(211)],
+    },
     // Asserted as a pair against one destination: a build that injected into everything passes
     // the bypass half alone, and one that injected into nothing passes the proxied half alone.
     Row {

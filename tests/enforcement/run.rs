@@ -35,9 +35,9 @@ use crate::common::{self, PROBE};
 use crate::row::{
     Action, Bracketed, CANARY, Cause, Checked, Declined, DedicatedFloor, Exchange, Exchanged,
     Expected, Fixture, Host, Invocation, Legs, Listening, Location, OVER_CEILING, Outcome, ROOT,
-    Row, Rung, SH, SHIM, SYSTEM_CURL, Seen, Services, Signalled, Substitution, Target, Terminal,
-    Traced, Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal, judge_request,
-    judge_unexamined, over_ceiling_name,
+    Row, Rung, SH, SHIM, SYSTEM_CURL, SYSTEM_ZSH, Seen, Services, Signalled, Substitution, Target,
+    Terminal, Traced, Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal,
+    judge_request, judge_unexamined, over_ceiling_name,
 };
 use playpen::refusal::EXIT_REFUSED;
 
@@ -78,6 +78,7 @@ pub fn run_on(rows: &[Row], host: &Host) -> Vec<Outcome> {
             Fixture::DescendantDenied => members.iter().map(|row| descendant_denied(row)).collect(),
             Fixture::Toolchain => members.iter().map(|row| toolchain(row)).collect(),
             Fixture::Excluded => members.iter().map(|row| excluded(row)).collect(),
+            Fixture::SystemShell => members.iter().map(|row| zsh_temporaries(row)).collect(),
             Fixture::Manifest => members.iter().map(|row| manifest_is_true(row)).collect(),
             Fixture::Shim => members.iter().map(|row| argv_matches(row)).collect(),
             Fixture::CredentialRoute | Fixture::RestrictedRoute => members
@@ -1212,6 +1213,41 @@ fn system_curl(row: &Row) -> Verdict {
         &outside,
         &seen,
     )
+}
+
+/// `P-zsh-heredoc` ([spec §17.2]): [`SYSTEM_ZSH`] does each thing that makes a temporary file,
+/// outside and then confined. `-f` reads no startup file of the operator's.
+///
+/// [spec §17.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#172-rows
+fn zsh_temporaries(row: &Row) -> Verdict {
+    if row.action != Action::ZshTemporaries {
+        return Verdict::Setup(format!("{:?} is not run by zsh", row.action));
+    }
+    let cat = common::os_bin("cat");
+    let script = format!(
+        "set -e\n{cat} <<EOF\nhere-document\nEOF\n{cat} <<<here-string\n\
+         {cat} =(print substitution)\n"
+    );
+    let ran = |command: &mut Command| {
+        let output = command.stdin(Stdio::null()).output().expect("run zsh");
+        let detail = match succeeded(output, "zsh") {
+            Ok(output) if output.stdout == b"here-document\nhere-string\nsubstitution\n" => {
+                return Seen::Succeeded;
+            }
+            Ok(output) => format!("zsh printed {:?}", String::from_utf8_lossy(&output.stdout)),
+            Err(detail) => detail,
+        };
+        Seen::Failed {
+            cause: None,
+            detail,
+        }
+    };
+    let outside = ran(Command::new(SYSTEM_ZSH).args(["-f", "-c", &script]));
+    let fixture = common::Fixture::with_mode("read");
+    // Inside alone: the run scratch is new, so any `zsh*` in it is one the shell left behind.
+    let script = format!("{script}left=($TMPDIR/zsh*(N))\n(( ! $#left ))\n");
+    let inside = ran(&mut fixture.run(&[SYSTEM_ZSH, "-f", "-c", &script]));
+    judge(row.expected, &outside, &inside)
 }
 
 /// Which leg a request op takes, mirroring the probe's own argument.
@@ -2592,6 +2628,9 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
         }
         Action::Live(_) => {
             return Err("a liveness row launches the agent, never the probe".into());
+        }
+        Action::ZshTemporaries => {
+            return Err("zsh is launched itself, never the probe".into());
         }
         Action::Read(t) => each("read", target(t)?)?,
         Action::List(t) => each("list", target(t)?)?,

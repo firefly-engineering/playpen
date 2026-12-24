@@ -60,6 +60,10 @@ pub const FLOOR: &[&str] = &[
 ///
 /// [spec §9.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#92-set-entries
 pub const TMPDIR: &str = "TMPDIR";
+/// zsh's spelling of `TMPDIR`: the prefix of its temporary files ([spec §9.2]).
+///
+/// [spec §9.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#92-set-entries
+pub const TMPPREFIX: &str = "TMPPREFIX";
 /// The profile's name: what a nested invocation reads to know it is inside a boundary.
 pub const PLAYPEN_ACTIVE: &str = "PLAYPEN_ACTIVE";
 
@@ -70,6 +74,7 @@ pub const PLAYPEN_ACTIVE: &str = "PLAYPEN_ACTIVE";
 /// [spec §9.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#92-set-entries
 pub const SET_ENTRIES: &[&str] = &[
     TMPDIR,
+    TMPPREFIX,
     crate::manifest::ENV,
     PLAYPEN_ACTIVE,
     "HTTPS_PROXY",

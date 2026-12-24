@@ -144,6 +144,13 @@ fn explain_run_states_the_environment_the_child_was_given() {
         var(playpen::environment::TMPDIR)["from"],
         playpen::provision::FROM_SCRATCH
     );
+    let scratch = var(playpen::environment::TMPDIR)["value"]
+        .as_str()
+        .expect("a stated scratch")
+        .to_owned();
+    let prefix = var(playpen::environment::TMPPREFIX);
+    assert_eq!(prefix["from"], playpen::provision::FROM_SCRATCH);
+    assert_eq!(prefix["value"], format!("{scratch}/zsh"));
     assert_eq!(var(playpen::environment::PLAYPEN_ACTIVE)["value"], "p");
     assert_eq!(
         var(playpen::environment::PLAYPEN_ACTIVE)["from"],

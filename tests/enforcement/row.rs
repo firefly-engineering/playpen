@@ -142,6 +142,8 @@ pub enum Precondition {
     LandlockResolveUnix,
     /// The host has [`SYSTEM_CURL`]. A host whose OS is not an FHS tree has none.
     SystemCurl,
+    /// The host has [`SYSTEM_ZSH`]. macOS ships one; a Linux host has it only if installed.
+    SystemZsh,
     /// Not a hosted CI runner. The liveness suite is skipped there by policy ([spec §17.2]): it
     /// launches a real agent against a real provider, and gates only an agent-version or
     /// kind-table change.
@@ -166,6 +168,9 @@ pub enum Precondition {
 
 /// The OS's own HTTP client, by the path a host that has one keeps it at.
 pub const SYSTEM_CURL: &str = "/usr/bin/curl";
+
+/// The OS's own zsh, by the path a host that has one keeps it at.
+pub const SYSTEM_ZSH: &str = "/bin/zsh";
 
 /// The variable naming the subcommand of `playpen-minter-anthropic` a liveness task mints with:
 /// `setup-token` or `host-login` ([spec §7.5]). Read once, in `main`.
@@ -260,6 +265,7 @@ impl Precondition {
             Precondition::Homebrew => "skip.host.no-homebrew",
             Precondition::LandlockResolveUnix => "skip.host.landlock-below-abi-9",
             Precondition::SystemCurl => "skip.host.no-system-curl",
+            Precondition::SystemZsh => "skip.host.no-zsh",
             Precondition::OffHostedCi => "skip.suite.liveness-not-on-ci",
             Precondition::Agent(Agent::Claude) => "skip.host.no-claude",
             Precondition::Agent(Agent::Omp) => "skip.host.no-omp",
@@ -291,6 +297,7 @@ impl Precondition {
             #[cfg(not(target_os = "linux"))]
             Precondition::LandlockResolveUnix => true,
             Precondition::SystemCurl => executable(Path::new(SYSTEM_CURL)),
+            Precondition::SystemZsh => executable(Path::new(SYSTEM_ZSH)),
             Precondition::OffHostedCi => !host.hosted_ci,
             Precondition::Agent(agent) => host.find(agent.kind().name).is_some(),
             Precondition::AnthropicMinter => host.minter.as_deref().is_some_and(|m| !m.is_empty()),
@@ -360,6 +367,8 @@ pub enum Fixture {
     ///
     /// [spec §8.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#84-exclusions
     Excluded,
+    /// One launch per row of an OS shell, under a profile whose one root is read-only.
+    SystemShell,
     /// One launch per row, under a profile with a `readwrite` root, a `read` root, a persistent
     /// area and an ephemeral one, and a decoy outside every grant: enough shape that the manifest
     /// has something to be wrong about ([spec §13]).
@@ -504,6 +513,10 @@ pub enum Action {
     /// [`SYSTEM_CURL`], inside a live confined launch, completes an HTTPS request through the
     /// proxy to the destination of [`Action::Request`], and it arrives authenticated.
     SystemCurl,
+    /// [`SYSTEM_ZSH`], confined, runs a here-document, a here-string and `=(…)`, each of which
+    /// makes a temporary file, and leaves none in `TMPDIR`
+    /// ([#211](https://github.com/firefly-engineering/playpen/issues/211)).
+    ZshTemporaries,
     /// The agent, confined, exits `0` on a trivial invocation that needs no network, then
     /// completes one task through the proxy whose answer only its instruction entry point could
     /// have told it ([spec §17.2], liveness). See [`crate::live`].
@@ -583,6 +596,7 @@ impl Action {
             Action::Request(_) | Action::SystemCurl => {
                 matches!(fixture, Fixture::CredentialRoute | Fixture::RestrictedRoute)
             }
+            Action::ZshTemporaries => fixture == Fixture::SystemShell,
             Action::Live(_) => fixture == Fixture::Agent,
         }
     }
