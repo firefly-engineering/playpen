@@ -47,7 +47,8 @@ fn a_refusal_is_one_line_with_no_run() {
         stderr,
         format!(
             "playpen: refusal.policy.unknown-field: {}:2:1: unknown field `profils`, expected one \
-             of version, definitions, minters, fragments, workspaces, profiles, shims\n",
+             of `version`, `definitions`, `minters`, `fragments`, `workspaces`, `profiles`, \
+             `shims`\n",
             policy.display()
         )
     );

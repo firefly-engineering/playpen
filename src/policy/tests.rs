@@ -167,6 +167,25 @@ fn a_type_mismatch_is_refused() {
 }
 
 #[test]
+fn a_quoted_version_is_a_type_refusal() {
+    let refusal = refused("version: \"1\"\n", Code::PolicyType);
+    assert!(names(&refusal, 1, 10), "{refusal}");
+}
+
+#[test]
+fn a_quoted_minter_timeout_is_a_type_refusal() {
+    let text = "\
+version: 1
+minters:
+  gh:
+    command: [/bin/true]
+    timeout: \"30\"
+";
+    let refusal = refused(text, Code::PolicyType);
+    assert!(names(&refusal, 5, 14), "{refusal}");
+}
+
+#[test]
 fn mode_no_is_an_invalid_variant() {
     let text = MINIMAL.replace("mode: readwrite", "mode: no");
     let refusal = refused(&text, Code::PolicyType);
@@ -355,8 +374,8 @@ workspaces:
     assert!(names(&refusal, 4, 11), "definition site: {refusal}");
 }
 
-/// The kinds serde-saphyr hands back only as a message, each raised through an alias, so a
-/// release that rewords them fails here rather than misfiling a refusal.
+/// Each refusal kind raised through an alias keeps its code from the inner error rather than
+/// falling back to a syntax refusal.
 #[test]
 fn an_unknown_field_through_an_alias_is_named_as_one() {
     let text = "\
