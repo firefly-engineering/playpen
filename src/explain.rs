@@ -11,8 +11,7 @@
 //! launch's.
 //!
 //! Each human form is rendered from the same value its `--json` form prints whole: the
-//! [`Resolved`] form, or the [`Record`] beside the exact platform command that pulls the run's
-//! denials ([`denials`]).
+//! [`Resolved`] form, or the [`Record`] beside the run's denials ([`Denials`]).
 //!
 //! [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
 //! [spec §4.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#42-launch-sequence
@@ -83,73 +82,9 @@ impl From<Fault> for Error {
     }
 }
 
-#[cfg(target_os = "macos")]
-impl Args {
-    /// Arguments for `explain --run <id>` (and `--json` when `json` is true), for tests calling
-    /// [`explain_with`] with an injected [`LogChannel`].
-    pub fn for_run(id: impl Into<String>, json: bool) -> Self {
-        Self {
-            profile: None,
-            cwd: None,
-            policy: None,
-            shim: None,
-            run: Some(id.into()),
-            list: false,
-            json,
-        }
-    }
-
-    /// Arguments for `explain --list`, for tests verifying listing touches no log channel.
-    pub fn for_list(json: bool) -> Self {
-        Self {
-            profile: None,
-            cwd: None,
-            policy: None,
-            shim: None,
-            run: None,
-            list: true,
-            json,
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub use log_probe::LogChannel;
-
 /// Answer `args` on `host`, writing the report to `out`. A report that cannot be written has
 /// nowhere else to go, so a write error is dropped.
-#[cfg(target_os = "macos")]
 pub fn explain(args: &Args, host: &Host, out: &mut impl Write) -> Result<(), Error> {
-    explain_with(args, host, out, &mut LogChannel::host())
-}
-
-/// Answer `args` on `host`, writing the report to `out`. A report that cannot be written has
-/// nowhere else to go, so a write error is dropped.
-#[cfg(not(target_os = "macos"))]
-pub fn explain(args: &Args, host: &Host, out: &mut impl Write) -> Result<(), Error> {
-    run_explain(args, host, out)
-}
-
-/// As [`explain`], with macOS's unified-log probe channel injected so tests can exercise both
-/// outcomes without calling `/usr/bin/log` ([#167]).
-///
-/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
-#[cfg(target_os = "macos")]
-pub fn explain_with(
-    args: &Args,
-    host: &Host,
-    out: &mut impl Write,
-    log: &mut LogChannel<'_>,
-) -> Result<(), Error> {
-    run_explain(args, host, out, log)
-}
-
-fn run_explain(
-    args: &Args,
-    host: &Host,
-    out: &mut impl Write,
-    #[cfg(target_os = "macos")] log: &mut LogChannel<'_>,
-) -> Result<(), Error> {
     let state = host.state.as_deref();
     let written = match &args.run {
         None if !args.list => {
@@ -163,21 +98,37 @@ fn run_explain(
         Some(id) => {
             let id = RunId::parse(id)
                 .ok_or_else(|| Refusal::new(Code::RunUnknown, format!("{id:?} is not a run id")))?;
-            let record = record::read(state, &id)?;
-            let denials = denials(&record);
+            // Asked before the record is read ([`record::is_running`]).
             #[cfg(target_os = "macos")]
-            if denials.is_some() {
-                log_probe::verify_log_persists(log)?;
-            }
+            let running = record::is_running(state, &id)?;
+            let record = record::read(state, &id)?;
+            #[cfg(target_os = "macos")]
+            let (denials, fault) = match recorded(
+                &record,
+                running,
+                &record::recording_path(state.ok_or_else(record::no_state)?, &id),
+            ) {
+                Ok(denials) => (denials.map(Denials::Recorded), None),
+                Err(fault) => (Some(Denials::Unverified), Some(fault)),
+            };
+            #[cfg(target_os = "linux")]
+            let (denials, fault) = (denials(&record).map(Denials::Command), None::<Fault>);
             let replay = Replay {
                 denials,
                 record: &record,
             };
-            if args.json {
+            let written = if args.json {
                 json(&replay, out)
             } else {
                 render_run(&replay, out)
+            };
+            // After the rest of the record, which the operator is owed whatever became of the
+            // denials: a run that ended by a fault never drained, and its record says which.
+            if let Some(fault) = fault {
+                let _ = written.and_then(|()| out.flush());
+                return Err(fault.into());
             }
+            written
         }
         None => {
             let records = record::list(state)?;
@@ -190,379 +141,6 @@ fn run_explain(
     };
     let _ = written.and_then(|()| out.flush());
     Ok(())
-}
-
-/// Interim macOS unified-log persistence probe ([#167], until [#162] reads denials from a live
-/// recording). Isolated in one `#[cfg(target_os = "macos")]` module so Linux stays untouched and
-/// #162 can retire it cleanly.
-///
-/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
-/// [#162]: https://github.com/firefly-engineering/playpen/issues/162
-#[cfg(target_os = "macos")]
-mod log_probe {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Output, Stdio};
-    use std::time::{Duration, Instant};
-
-    use crate::code::Code;
-    use crate::fault::Fault;
-    use crate::record::RunId;
-
-    type Provoke<'a> = Box<dyn FnMut(&Path) -> Result<(), String> + 'a>;
-    type Show<'a> = Box<dyn FnMut(&str) -> Result<String, String> + 'a>;
-
-    /// How `explain --run` probes macOS's unified log before presenting a `log show` query
-    /// ([#167](https://github.com/firefly-engineering/playpen/issues/167)).
-    ///
-    /// Real runs use [`LogChannel::host`], which provokes a `file-read-data` denial on a unique
-    /// path with `sandbox-exec` and polls `/usr/bin/log show --style ndjson` under a deadline,
-    /// each call bounded in its own process group. Tests replace the channel so both outcomes —
-    /// marker found and marker missing — run without invoking `/usr/bin/log`.
-    pub struct LogChannel<'a> {
-        /// Provoke one known Sandbox `file-read-data` denial on `marker`, a unique file on disk.
-        pub provoke: Provoke<'a>,
-        /// One bounded `log show --style ndjson` query for `marker`, returning its stdout.
-        pub show: Show<'a>,
-        /// Overall deadline for polling `show` before concluding the log does not keep denials.
-        pub deadline: Duration,
-        /// Pause between polls while waiting for the denial to appear.
-        pub poll_every: Duration,
-    }
-
-    const LOG_PROBE_DEADLINE: Duration = Duration::from_secs(10);
-    const PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
-    const LOG_POLL_EVERY: Duration = Duration::from_millis(250);
-
-    const UNPERSISTED_MESSAGE: &str =
-        "this host's unified log does not keep Sandbox denials; see #162";
-
-    impl LogChannel<'static> {
-        /// The host's real log channel: `sandbox-exec` and bounded `/usr/bin/log show --style ndjson`.
-        pub fn host() -> Self {
-            Self {
-                provoke: Box::new(provoke_denial),
-                show: Box::new(show_denials),
-                deadline: LOG_PROBE_DEADLINE,
-                poll_every: LOG_POLL_EVERY,
-            }
-        }
-    }
-
-    /// Establish that this host's unified log keeps kernel Sandbox denials before presenting a
-    /// `log show` query ([ADR 0024], [ADR 0016], [#167]).
-    ///
-    /// Provokes one known `file-read-data` denial on a unique marker file in a throwaway sandbox,
-    /// then polls `log show` for it under `log.deadline`. A missing marker is a fault rather than
-    /// an empty result or a bare command that would return nothing.
-    ///
-    /// [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
-    /// [ADR 0016]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0016-the-suite-defines-the-backend-and-an-assertion-that-can-pass-vacuously-is-a-defect.md
-    /// [#167]: https://github.com/firefly-engineering/playpen/issues/167
-    pub(super) fn verify_log_persists(log: &mut LogChannel<'_>) -> Result<(), Fault> {
-        let marker = MarkerFile::create().map_err(|why| unverifiable(&why))?;
-        (log.provoke)(&marker.path).map_err(|why| unverifiable(&why))?;
-        let deadline = Instant::now() + log.deadline;
-        loop {
-            let last_error = match (log.show)(&marker.text) {
-                Ok(stdout) if contains_denial(&stdout, &marker.text) => return Ok(()),
-                Ok(_) => None,
-                Err(why) => Some(why),
-            };
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(match last_error {
-                    Some(why) => unverifiable(&why),
-                    None => Fault::new(Code::BugLogUnpersisted, UNPERSISTED_MESSAGE),
-                });
-            };
-            if remaining.is_zero() {
-                return Err(match last_error {
-                    Some(why) => unverifiable(&why),
-                    None => Fault::new(Code::BugLogUnpersisted, UNPERSISTED_MESSAGE),
-                });
-            }
-            std::thread::sleep(log.poll_every.min(remaining));
-        }
-    }
-
-    fn unverifiable(detail: &str) -> Fault {
-        Fault::new(
-            Code::BugLogUnpersisted,
-            format!("cannot verify whether {UNPERSISTED_MESSAGE} ({detail})"),
-        )
-    }
-
-    /// A unique empty file in a canonical temporary directory, removed when dropped.
-    struct MarkerFile {
-        path: PathBuf,
-        text: String,
-    }
-
-    impl MarkerFile {
-        fn create() -> Result<Self, String> {
-            let dir = probe_dir()?;
-            let id = RunId::allocate().map_err(|err| err.message().to_owned())?;
-            let path = dir.join(format!("playpen-log-probe-{id}"));
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|err| format!("create marker {}: {err}", path.display()))?;
-            let text = path
-                .to_str()
-                .ok_or_else(|| format!("marker path {} is not UTF-8", path.display()))?
-                .to_owned();
-            Ok(Self { path, text })
-        }
-    }
-
-    impl Drop for MarkerFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    /// A canonical temporary directory whose path can be quoted cleanly inside a Seatbelt profile
-    /// and an NSPredicate (`"` and `\` would break both). Falls back to `/private/tmp` when
-    /// `TMPDIR` is unavailable or carries characters that cannot be quoted.
-    fn probe_dir() -> Result<PathBuf, String> {
-        let safe = |path: &Path| {
-            path.to_str().is_some_and(|text| {
-                !text
-                    .chars()
-                    .any(|c| c == '"' || c == '\\' || c.is_control())
-            })
-        };
-        for candidate in [std::env::temp_dir(), PathBuf::from("/private/tmp")] {
-            if let Ok(resolved) = candidate.canonicalize()
-                && safe(&resolved)
-            {
-                return Ok(resolved);
-            }
-        }
-        Err("no usable temporary directory for the log probe marker".into())
-    }
-
-    /// Provoke one known `file-read-data` Sandbox denial on `marker` in a throwaway sandbox.
-    fn provoke_denial(marker: &Path) -> Result<(), String> {
-        let path = marker
-            .to_str()
-            .ok_or_else(|| format!("marker path {} is not UTF-8", marker.display()))?;
-        let profile =
-            format!("(version 1)(allow default)(deny file-read-data (literal \"{path}\"))");
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", &profile, "/bin/cat", path]);
-        let output = run_bounded(command, "sandbox-exec", PROBE_CALL_TIMEOUT)?;
-        // A Seatbelt denial on the existing marker file makes `/bin/cat` exit 1 (`EPERM`). Exit 0
-        // means the read was not denied; any other exit (e.g., 64/65/71 from `sandbox-exec`
-        // itself, or a signal death) means the probe could not provoke a denial.
-        if output.status.code() != Some(1) {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            let detail = detail.trim();
-            return Err(match detail.is_empty() {
-                true => format!(
-                    "sandbox-exec did not deny the probe read ({})",
-                    output.status
-                ),
-                false => format!(
-                    "sandbox-exec did not deny the probe read ({}): {detail}",
-                    output.status
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Run one bounded `/usr/bin/log show --style ndjson` query looking for Sandbox denials on
-    /// `marker`. `/usr/bin/log` by path, because `log` alone is a zsh builtin.
-    fn show_denials(marker: &str) -> Result<String, String> {
-        let mut command = Command::new("/usr/bin/log");
-        command
-            .args(["show", "--last", "1m", "--style", "ndjson", "--predicate"])
-            .arg(format!(
-                "sender == \"Sandbox\" AND eventMessage CONTAINS \"{marker}\""
-            ));
-        let output = run_bounded(command, "log show", PROBE_CALL_TIMEOUT)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "log show exited with {}: {}",
-                output.status,
-                stderr.trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    /// Whether `stdout` from `log show --style ndjson` holds a real Sandbox `file-read-data`
-    /// denial for `marker`. Parses each JSON line rather than matching raw text: `log show` echoes
-    /// its own predicate (carrying `marker`) in a non-JSON banner line, and escapes `/` as `\/` in
-    /// JSON.
-    fn contains_denial(stdout: &str, marker: &str) -> bool {
-        let expected = format!("deny(1) file-read-data {marker}");
-        stdout.lines().any(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|entry| entry["eventMessage"].as_str().map(str::to_owned))
-                .is_some_and(|message| message.contains(&expected))
-        })
-    }
-
-    /// Run `command` in its own process group with a hard `timeout`. A command still running past
-    /// `timeout` is killed with its entire process group (`SIGKILL`) so a wedged `log show` never
-    /// hangs `explain` ([#147](https://github.com/firefly-engineering/playpen/issues/147)).
-    fn run_bounded(mut command: Command, what: &str, timeout: Duration) -> Result<Output, String> {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .map_err(|err| format!("run {what}: {err}"))?;
-        let Some(mut stdout_pipe) = child.stdout.take() else {
-            kill_group(&mut child);
-            return Err(format!("{what} has no stdout"));
-        };
-        let Some(mut stderr_pipe) = child.stderr.take() else {
-            kill_group(&mut child);
-            return Err(format!("{what} has no stderr"));
-        };
-        std::thread::scope(|scope| {
-            let out = scope.spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = stdout_pipe.read_to_end(&mut bytes);
-                bytes
-            });
-            let err = scope.spawn(move || {
-                let mut bytes = Vec::new();
-                let _ = stderr_pipe.read_to_end(&mut bytes);
-                bytes
-            });
-            let started = Instant::now();
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => {}
-                    Err(e) => {
-                        kill_group(&mut child);
-                        break Err(format!("wait on {what}: {e}"));
-                    }
-                }
-                if started.elapsed() > timeout {
-                    kill_group(&mut child);
-                    break Err(format!(
-                        "{what} was still running after {timeout:?}, and was killed"
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            let status = status?;
-            let stdout = out
-                .join()
-                .map_err(|_| format!("reading {what}'s stdout panicked"))?;
-            let stderr = err
-                .join()
-                .map_err(|_| format!("reading {what}'s stderr panicked"))?;
-            Ok(Output {
-                status,
-                stdout,
-                stderr,
-            })
-        })
-    }
-
-    /// Kill `child`'s process group and reap `child`.
-    fn kill_group(child: &mut Child) {
-        if let Ok(group) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: `process_group(0)` made `child` its own group leader, and it is not reaped
-            // yet.
-            unsafe { libc::killpg(group, libc::SIGKILL) };
-        }
-        let _ = child.wait();
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        /// `log show --style ndjson` echoes the predicate (including the marker path) in its
-        /// banner, and escapes `/` as `\/` in real JSON entries. Only a real JSON entry whose
-        /// `eventMessage` carries the provoked `file-read-data` denial matches.
-        #[test]
-        fn contains_denial_matches_escaped_ndjson_and_rejects_banner() {
-            let marker = "/private/tmp/playpen-log-probe-01M45GQTY3RF111ZQ8WPJ5SKTY";
-            let banner_only = format!(
-                "Filtering the log data using \"sender == \\\"Sandbox\\\" AND composedMessage \
-                 CONTAINS \\\"{marker}\\\"\"\n\
-                 Skipping info and debug messages, pass --info and/or --debug to include.\n\
-                 {{\"count\":0,\"finished\":1}}\n"
-            );
-            assert!(!contains_denial(&banner_only, marker));
-
-            let escaped = marker.replace('/', "\\/");
-            let with_entry = format!(
-                "{banner_only}\
-                 {{\"eventMessage\":\"Sandbox: cat(42) deny(1) file-read-data {escaped}\"}}\n"
-            );
-            assert!(contains_denial(&with_entry, marker));
-        }
-
-        /// A wedged `log show` must be killed with its entire process group at its deadline, never
-        /// hanging `explain` ([#147](https://github.com/firefly-engineering/playpen/issues/147)).
-        #[test]
-        fn run_bounded_kills_a_wedged_command_and_its_descendants() {
-            let dir = tempfile::TempDir::new().expect("dir");
-            let survived = dir.path().join("survived");
-            let mut command = Command::new("/bin/sh");
-            command.args([
-                "-c",
-                &format!("(sleep 1; touch '{}') & wait", survived.display()),
-            ]);
-            let started = Instant::now();
-            let err = run_bounded(command, "log show", Duration::from_millis(100))
-                .expect_err("past its deadline");
-            assert!(started.elapsed() < Duration::from_secs(1), "{err}");
-            assert!(err.contains("log show"), "{err}");
-            std::thread::sleep(Duration::from_millis(1200));
-            assert!(!survived.exists(), "a grandchild outlived the deadline");
-        }
-
-        /// When `provoke` fails, `verify_log_persists` faults immediately without polling `show`;
-        /// when `show` keeps failing until the deadline, the fault carries that detail and says
-        /// verification could not complete rather than claiming the log dropped denials.
-        #[test]
-        fn verify_log_persists_surfaces_channel_errors_in_the_fault() {
-            let mut polls = 0usize;
-            let fault = {
-                let mut channel = LogChannel {
-                    provoke: Box::new(|_| Err("sandbox-exec refused".into())),
-                    show: Box::new(|_| {
-                        polls += 1;
-                        Ok(String::new())
-                    }),
-                    deadline: Duration::from_millis(30),
-                    poll_every: Duration::from_millis(5),
-                };
-                verify_log_persists(&mut channel).expect_err("faults")
-            };
-            assert_eq!(polls, 0, "show is not polled if provoke failed");
-            assert_eq!(fault.code, Code::BugLogUnpersisted);
-            assert!(fault.message().contains("cannot verify"), "{fault}");
-            assert!(fault.message().contains("sandbox-exec refused"), "{fault}");
-
-            let mut channel = LogChannel {
-                provoke: Box::new(|_| Ok(())),
-                show: Box::new(|_| Err("log show timed out".into())),
-                deadline: Duration::from_millis(20),
-                poll_every: Duration::from_millis(5),
-            };
-            let fault = verify_log_persists(&mut channel).expect_err("faults");
-            assert_eq!(fault.code, Code::BugLogUnpersisted);
-            assert!(fault.message().contains("cannot verify"), "{fault}");
-            assert!(fault.message().contains("log show timed out"), "{fault}");
-        }
-    }
 }
 
 /// The boundary `args` selects on `host`: the launch sequence's steps 3 to 6 that need no
@@ -907,14 +485,58 @@ fn render_grant(
     )
 }
 
-/// What `explain --run` reports: the stored record whole, and the command that pulls its denials.
+/// The denials of one run, as this platform can give them.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Denials {
+    /// The exact command that pulls them from the journal.
+    #[cfg(target_os = "linux")]
+    Command(String),
+    /// The denials themselves, one a line as the kernel logged it, out of the run's recording.
+    #[cfg(target_os = "macos")]
+    Recorded(Vec<String>),
+    /// Unknown, because nothing vouches for the recording: `null` in the JSON form, and always
+    /// followed by the fault that says why.
+    #[cfg(target_os = "macos")]
+    Unverified,
+}
+
+/// What `explain --run` reports: the stored record whole, and its denials.
 #[derive(serde::Serialize)]
 struct Replay<'a> {
     #[serde(flatten)]
     record: &'a Record,
-    /// `null` where there is none: a run that never launched, or Linux, until its command is
-    /// settled.
-    denials: Option<String>,
+    /// `null` where there is nothing to say: a run that never launched, or, on Linux, one that was
+    /// not traced, or, on macOS, one whose recording is unverified, which is a fault as well.
+    denials: Option<Denials>,
+}
+
+impl Denials {
+    /// What the `denials` field of the human form says. Each recorded denial follows on a line of
+    /// its own.
+    fn summary(&self, record: &Record) -> String {
+        match self {
+            #[cfg(target_os = "linux")]
+            Denials::Command(command) => {
+                // Only a recording is worded by whether its run has ended.
+                let _ = record;
+                command.clone()
+            }
+            #[cfg(target_os = "macos")]
+            Denials::Unverified => "unverified".to_owned(),
+            #[cfg(target_os = "macos")]
+            Denials::Recorded(denials) => {
+                let count = match denials.len() {
+                    0 => "none".to_owned(),
+                    some => some.to_string(),
+                };
+                match record.ended_at_unix_ms {
+                    Some(_) => count,
+                    None => format!("{count} so far, and the run is still going"),
+                }
+            }
+        }
+    }
 }
 
 fn json(value: &impl serde::Serialize, out: &mut impl Write) -> io::Result<()> {
@@ -966,7 +588,10 @@ fn render_run(replay: &Replay, out: &mut impl Write) -> io::Result<()> {
                         .map(|f| format!("{}: {}", f.code, f.message)),
                 ),
             ),
-            ("denials", known(replay.denials.clone())),
+            (
+                "denials",
+                known(replay.denials.as_ref().map(|d| d.summary(record))),
+            ),
             // Which regime denied a unix-socket credential oracle, stated outward only: never in the
             // manifest, because it maps what is worth attacking ([spec §6.3]).
             //
@@ -989,6 +614,12 @@ fn render_run(replay: &Replay, out: &mut impl Write) -> io::Result<()> {
         ];
     for (name, value) in fields {
         writeln!(out, "{name:<9} {}", OneLine(&value))?;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(Denials::Recorded(denials)) = &replay.denials {
+        for denial in denials {
+            writeln!(out, "denied    {}", OneLine(denial))?;
+        }
     }
     // What teardown could not do, one sentence a line ([spec §4.2] step 18). Shown because no
     // teardown failure changes the exit status, so the record is the only place a revoker that
@@ -1062,52 +693,77 @@ fn render_env(env: Option<&[resolve::ResolvedVar]>, out: &mut impl Write) -> io:
     Ok(())
 }
 
-/// How far the denials window reaches past the record's own times, in seconds. The unified log
-/// stamps an entry from its own clock, not the wall clock the record reads, and the two disagree:
-/// on a `macos-15` CI runner a descendant's denial, made after the record's launch time, was
-/// logged at least 52ms before it, outside a window cut at that second
-/// ([#142](https://github.com/firefly-engineering/playpen/issues/142)). One sample bounds the skew
-/// from below only, so the margin is generous rather than measured. A tagged run's predicate
-/// matches that run alone, so it costs `log show` only a little more to read; a pre-tag record's
-/// pid filter admits ten more seconds in which another process could have held that pid.
+/// The denials the recording at `path` holds of the run `record` is of, or `None` for a run that
+/// never launched ([ADR 0035]). `running` is whether the run is still going.
+///
+/// A recording is read only where it can be vouched for: one that drained is complete, and one of
+/// a run still going, seen to attach, holds what has come through so far. Anything else is a fault
+/// naming why, never a list: an empty one would read as "nothing was denied", and so would a short
+/// one ([ADR 0024]).
+///
+/// [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
+/// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
 #[cfg(target_os = "macos")]
-const LOG_CLOCK_MARGIN_S: u64 = 5;
+fn recorded(record: &Record, running: bool, path: &Path) -> Result<Option<Vec<String>>, Fault> {
+    use crate::record::RecordingState;
 
-/// The exact platform command that pulls the denials of the run `record` holds, or `None` for a run
-/// that never launched ([spec §14.2]).
-///
-/// On macOS the query is the run's window, widened to the whole seconds `log show` takes and by
-/// [`LOG_CLOCK_MARGIN_S`] either side, filtered to the run's denial tag, which the kernel logs
-/// with every denial in the confined tree
-/// ([`crate::backend::denial_tag`]). A record written before runs were tagged holds none, and is
-/// filtered to the child's pid instead, which misses its descendants' denials
-/// ([#124](https://github.com/firefly-engineering/playpen/issues/124)). `/usr/bin/log` by path,
-/// because `log` alone is a zsh builtin.
-///
-/// [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
-#[cfg(target_os = "macos")]
-fn denials(record: &Record) -> Option<String> {
-    let pid = record.pid?;
-    let launched = record.launched_at_unix_ms?;
-    let start = (launched / 1000).saturating_sub(LOG_CLOCK_MARGIN_S);
-    let mut command = format!("/usr/bin/log show --start '{}'", log_time(start));
-    if let Some(ended) = record.ended_at_unix_ms {
-        let end = ended.div_ceil(1000) + LOG_CLOCK_MARGIN_S;
-        command += &format!(" --end '{}'", log_time(end));
+    if record.pid.is_none() {
+        return Ok(None);
     }
-    // A tagged run is found by its tag, which its whole tree logs; an older one by the child's pid.
-    // The stored tag is printed into a shell command, so it is used only when it is the one this
-    // run's id makes: an edited or damaged record falls back to the pid rather than injecting.
-    let made = RunId::parse(&record.run).and_then(|run| crate::backend::denial_tag(&run));
-    let mark = match (&record.denial_tag, made) {
-        (Some(stored), Some(made)) if *stored == made => made,
-        _ => format!("({pid})"),
+    let unverified = |why: &str| {
+        Err(Fault::new(
+            Code::BugRecordingUnverified,
+            format!("what this run was denied cannot be told: {why}"),
+        ))
     };
-    command +=
-        &format!(" --predicate 'sender == \"Sandbox\" AND eventMessage CONTAINS \"{mark}\"'");
-    Some(command)
+    match &record.denial_recording {
+        Some(RecordingState::Drained) => {}
+        Some(RecordingState::Attached) if running && record.ended_at_unix_ms.is_none() => {}
+        Some(RecordingState::Attached) => {
+            return unverified(&format!(
+                "playpen ended before it saw the log stream drain; what did come through is in {}",
+                path.display()
+            ));
+        }
+        Some(RecordingState::Unverified { why }) => {
+            return unverified(&format!(
+                "{why}; what did come through is in {}",
+                path.display()
+            ));
+        }
+        None => return unverified("it was launched by a playpen that recorded no denials"),
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return unverified(&format!(
+                "its recording {} cannot be read: {err}",
+                path.display()
+            ));
+        }
+    };
+    // Every denial ends its line, so what follows the last one is a denial still being written.
+    let lines: Vec<String> = String::from_utf8_lossy(&bytes)
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(str::to_owned)
+        .collect();
+    // A run still going has no other place to say its stream died or dropped something.
+    match lines
+        .iter()
+        .find_map(|line| line.strip_prefix(record::UNVERIFIED))
+    {
+        Some(why) => unverified(&format!(
+            "{why}; what did come through is in {}",
+            path.display()
+        )),
+        None => Ok(Some(lines)),
+    }
 }
 
+/// The exact command that pulls the denials of the run `record` holds, or `None` for a run that
+/// never launched ([spec §14.2]).
+///
 /// On Linux the query filters on the Landlock **domain id**, which covers the child's whole tree
 /// where a pid does not ([spec §14.2]). The record holds one only for a run that was traced: the
 /// id is learned by reading the journal, and a run that asked for no trace never read it, so
@@ -1116,14 +772,11 @@ fn denials(record: &Record) -> Option<String> {
 /// The id is printed into a shell command, so it is used only when it reads as one — a Landlock
 /// domain id is hex — and an edited or damaged record yields no command rather than an injection.
 ///
-/// The filter is a **fixed string** the operator runs, which is what macOS's `CONTAINS` predicate
-/// is too: the journal has no field holding the domain, so there is nowhere to match on. It is not
-/// the tokenizer rule of [`crate::trace`], which governs what *playpen* reads a record with.
+/// The filter is a **fixed string** the operator runs: the journal has no field holding the
+/// domain, so there is nowhere to match on. It is not the tokenizer rule of [`crate::trace`], which governs what *playpen* reads a record with.
 ///
-/// No clock margin, unlike macOS: journald stamps an entry from `CLOCK_REALTIME`, the same clock
-/// the record's own timestamps come from, so the window needs no widening
-/// ([#142](https://github.com/firefly-engineering/playpen/issues/142) was about the unified log's
-/// separate time base).
+/// No clock margin: journald stamps an entry from `CLOCK_REALTIME`, the same clock the record's own
+/// timestamps come from, so the window needs no widening.
 ///
 /// [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
 #[cfg(target_os = "linux")]
@@ -1171,14 +824,6 @@ pub fn timestamp(unix_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
-/// `unix_s` as `log show` reads a time, in UTC.
-#[cfg(target_os = "macos")]
-fn log_time(unix_s: u64) -> String {
-    let (year, month, day, ms) = civil(unix_s * 1000);
-    let (hour, minute, second, _) = clock(ms);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}+0000")
-}
-
 /// Milliseconds into a day as hours, minutes, seconds and milliseconds.
 fn clock(ms: u64) -> (u64, u64, u64, u64) {
     (
@@ -1216,7 +861,6 @@ mod tests {
     use super::*;
 
     /// A record of a run launched at `launched` and, if it has, ended at `ended`, as child `pid`.
-    /// Written before denials were tagged, so it holds no tag.
     fn ran(pid: Option<i32>, launched: Option<u64>, ended: Option<u64>) -> Record {
         serde_json::from_value(serde_json::json!({
             "format": 1,
@@ -1276,74 +920,60 @@ mod tests {
         }
     }
 
-    /// A tagged run is queried by its tag, which every process in its tree logs its denials with,
-    /// and not by the child's pid, which only the child does
-    /// ([#124](https://github.com/firefly-engineering/playpen/issues/124)).
+    /// A recording is read only where it can be vouched for. Every other one is a fault that says
+    /// why and, where a file holds part of the answer, names it: never an empty list, and never a
+    /// short one ([ADR 0035]).
+    ///
+    /// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
     #[test]
     #[cfg(target_os = "macos")]
-    fn a_tagged_runs_denials_are_queried_by_its_tag() {
-        let mut record = ran(
-            Some(82276),
-            Some(1_791_186_693_069),
-            Some(1_791_186_693_200),
-        );
-        record.denial_tag = Some("playpen-run-01M45GQTY3RF111ZQ8WPJ5SKTY".into());
-        assert_eq!(
-            denials(&record).as_deref(),
-            Some(
-                "/usr/bin/log show --start '2026-10-05 07:51:28+0000' \
-                 --end '2026-10-05 07:51:39+0000' \
-                 --predicate 'sender == \"Sandbox\" AND \
-                 eventMessage CONTAINS \"playpen-run-01M45GQTY3RF111ZQ8WPJ5SKTY\"'"
-            )
-        );
-    }
+    fn a_recording_is_read_only_where_it_can_be_vouched_for() {
+        use crate::record::RecordingState;
 
-    /// A tag that is not the one the run's id makes is never printed into the command: the record
-    /// is a file anyone with the user's rights can edit, and the command is meant to be pasted.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn a_tag_the_run_id_does_not_make_falls_back_to_the_pid() {
-        let mut record = ran(
-            Some(82276),
-            Some(1_791_186_693_069),
-            Some(1_791_186_693_200),
-        );
-        record.denial_tag = Some("x\"' ; rm -rf ~ ; '".into());
-        let command = denials(&record).expect("a command");
-        assert!(command.ends_with("CONTAINS \"(82276)\"'"), "{command}");
-        assert!(!command.contains("rm -rf"), "{command}");
-    }
+        let dir = tempfile::TempDir::new().expect("dir");
+        let path = dir.path().join("recording");
+        // The last denial is still being written.
+        std::fs::write(&path, "T a\nT b\nT c").expect("recording");
+        let (launched, ended) = (Some(1_791_186_693_069), Some(1_791_186_693_200));
+        let asked = |ended, recording: Option<RecordingState>, running| {
+            let mut record = ran(Some(82276), launched, ended);
+            record.denial_recording = recording;
+            recorded(&record, running, &path)
+        };
+        let whole = Ok(Some(vec!["T a".to_owned(), "T b".to_owned()]));
+        assert_eq!(asked(ended, Some(RecordingState::Drained), false), whole);
+        assert_eq!(asked(None, Some(RecordingState::Attached), true), whole);
 
-    /// A record written before denials were tagged is queried by the child's pid, the best it
-    /// holds. The window is widened to whole seconds, the precision `log show` takes, and by
-    /// [`LOG_CLOCK_MARGIN_S`] either side, and given in UTC so that it means the same instant
-    /// wherever the command is pasted.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn the_denials_command_names_the_runs_window_and_pid() {
-        let record = ran(
-            Some(82276),
-            Some(1_791_186_693_069),
-            Some(1_791_186_693_200),
-        );
-        assert_eq!(
-            denials(&record).as_deref(),
-            Some(
-                "/usr/bin/log show --start '2026-10-05 07:51:28+0000' \
-                 --end '2026-10-05 07:51:39+0000' \
-                 --predicate 'sender == \"Sandbox\" AND eventMessage CONTAINS \"(82276)\"'"
-            )
-        );
-    }
+        let unattached = || RecordingState::Unverified {
+            why: "never attached".into(),
+        };
+        let partial = path.to_str().expect("utf-8");
+        for (ended, recording, running, why) in [
+            // Killed: nothing holds its lock, and nothing ended it.
+            (None, Some(RecordingState::Attached), false, partial),
+            // Faulted: ended, without the teardown that drains.
+            (ended, Some(RecordingState::Attached), false, partial),
+            (ended, Some(RecordingState::Attached), true, partial),
+            (ended, Some(unattached()), false, "never attached"),
+            (None, Some(unattached()), true, partial),
+            // Written before runs were recorded.
+            (ended, None, false, "recorded no denials"),
+        ] {
+            let fault = asked(ended, recording, running).expect_err("a fault");
+            assert_eq!(fault.code, Code::BugRecordingUnverified);
+            assert!(fault.message().contains(why), "{fault}");
+        }
 
-    /// A run still going, or one that died of a fault, has no end: the query runs up to now.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn a_run_without_an_end_is_queried_up_to_now() {
-        let record = ran(Some(82276), Some(1_791_186_693_069), None);
-        let command = denials(&record).expect("a command");
-        assert!(!command.contains("--end"), "{command}");
+        // The stream died, and the run goes on.
+        std::fs::write(&path, format!("T a\n{}it died\n", record::UNVERIFIED)).expect("recording");
+        let fault = asked(None, Some(RecordingState::Attached), true).expect_err("a fault");
+        assert!(fault.message().contains("it died"), "{fault}");
+
+        std::fs::remove_file(&path).expect("removed");
+        let fault = asked(ended, Some(RecordingState::Drained), false).expect_err("a fault");
+        assert!(fault.message().contains("cannot be read"), "{fault}");
+        // Nothing ran confined, so there is nothing to record.
+        assert_eq!(recorded(&ran(None, None, None), false, &path), Ok(None));
     }
 
     /// `denials` sits beside the record's own fields in `--json`, so a field of that name in the
@@ -1356,6 +986,7 @@ mod tests {
 
     /// Nothing ran confined, so there is nothing to pull.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_run_that_never_launched_has_no_denials_command() {
         assert_eq!(denials(&ran(None, None, None)), None);
     }

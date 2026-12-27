@@ -111,7 +111,7 @@ pub fn main(
     args: impl IntoIterator<Item = OsString>,
     host: Host,
     probe: impl FnOnce() -> Mechanism,
-    open_trace: impl FnOnce(&Path, &Path, &RunId) -> Result<trace::Tracing, Refusal>,
+    open_trace: impl FnOnce(Option<&Path>, &Path, &RunId) -> Result<Option<trace::Tracing>, Refusal>,
 ) -> i32 {
     // Parsing has no effect, so it can come first. `explain` and `check` launch nothing
     // ([spec §14.2], [spec §10.5]), so they open no record and push no run out of the ring, and nor
@@ -182,7 +182,7 @@ fn invoke(
     host: Host,
     record: &mut RunRecord,
     probe: impl FnOnce() -> Mechanism,
-    open_trace: impl FnOnce(&Path, &Path, &RunId) -> Result<trace::Tracing, Refusal>,
+    open_trace: impl FnOnce(Option<&Path>, &Path, &RunId) -> Result<Option<trace::Tracing>, Refusal>,
 ) -> Result<i32, Refusal> {
     // `run` resolves no context of its own, so `PLAYPEN_PROFILE` is not one of its inputs.
     let Host {
@@ -252,7 +252,7 @@ fn shim_main(
     argv: &[OsString],
     host: Host,
     probe: impl FnOnce() -> Mechanism,
-    open_trace: impl FnOnce(&Path, &Path, &RunId) -> Result<trace::Tracing, Refusal>,
+    open_trace: impl FnOnce(Option<&Path>, &Path, &RunId) -> Result<Option<trace::Tracing>, Refusal>,
 ) -> i32 {
     // Re-entry comes first, before anything is opened or recorded: inside an existing boundary the
     // shim `exec`s the target and never re-sandboxes, so there is no run of its own to record.
@@ -291,7 +291,7 @@ fn shim_invoke(
     host: Host,
     record: &mut RunRecord,
     probe: impl FnOnce() -> Mechanism,
-    open_trace: impl FnOnce(&Path, &Path, &RunId) -> Result<trace::Tracing, Refusal>,
+    open_trace: impl FnOnce(Option<&Path>, &Path, &RunId) -> Result<Option<trace::Tracing>, Refusal>,
 ) -> Result<i32, Refusal> {
     let Host {
         cwd,
@@ -572,7 +572,7 @@ fn run(
     record: &mut RunRecord,
     probe: impl FnOnce() -> Mechanism,
     floor_self_test: impl FnOnce(Option<&Path>, &mut RunRecord) -> Result<(), Refusal>,
-    open_trace: impl FnOnce(&Path, &Path, &RunId) -> Result<trace::Tracing, Refusal>,
+    open_trace: impl FnOnce(Option<&Path>, &Path, &RunId) -> Result<Option<trace::Tracing>, Refusal>,
 ) -> Result<i32, Refusal> {
     let Context {
         explicit,
@@ -649,20 +649,23 @@ fn run(
     //
     // [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
     record.unix_socket_regime(&mechanism::Regime::probe());
-    // Step 7's third check, and the only one a flag asks for: the denial trace's preconditions,
-    // each refusing **the flag** by its own code ([spec §14.5]). Before step 9, so a refusal here
+    // Step 7's third check: the denial trace's preconditions, each refusing **the flag** by its
+    // own code ([spec §14.5]). On macOS, which has none, this is also where every run's recording
+    // starts, flag or no flag ([ADR 0035]). Before step 9, so a refusal here
     // leaves no scratch behind, and the self-test's own throwaway file lives in playpen's state
     // directory rather than in a run scratch that does not exist yet.
     //
+    // [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
     // [spec §14.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#145---trace-denials
-    let mut tracing = match &traced_into {
-        None => None,
-        Some(file) => {
-            let tracing = open_trace(file, state.ok_or_else(record::no_state)?, record.id())?;
-            record.tracing(tracing.file());
-            Some(tracing)
-        }
-    };
+    let mut tracing = open_trace(
+        traced_into.as_deref(),
+        state.ok_or_else(record::no_state)?,
+        record.id(),
+    )?;
+    if let Some(file) = &traced_into {
+        record.tracing(file);
+    }
+    record.recording(tracing.as_ref().and_then(trace::Tracing::recording));
     // Step 9. Removed again when this returns: at teardown, or on any refusal from here on.
     let mut provisioned = layout.provision()?;
     // Step 10: every credential this profile's routes resolve, minted unconfined on the host
@@ -829,12 +832,14 @@ fn run(
     }
     // Step 18.4: stop the tail and bracket the run with the second self-test. A failure here
     // marks the trace **unverified** in the record and in the trace itself, and changes no exit
-    // status — the trace is an account of the run, not a verdict on it.
+    // status — the trace is an account of the run, not a verdict on it. The recording ends here
+    // too, and says for itself whether it is complete.
     if let Some(mut tracing) = tracing.into_inner() {
         let unverified = tracing.stop();
         record
             .borrow_mut()
             .traced(tracing.domain(), unverified.clone());
+        record.borrow_mut().recording(tracing.recording());
         if let Some(why) = unverified {
             record.borrow_mut().torn_down(why);
         }
@@ -974,8 +979,8 @@ mod tests {
                 env_profile: None,
                 kind: kind::require("claude").expect("a known kind"),
                 shim: None,
-                // No flag, so the trace's own seam is never reached: these tests are about the
-                // two checks that run on every launch.
+                // These tests are about the two checks ahead of the trace's own seam, which they
+                // never reach.
                 trace: None,
             },
             &policy,
@@ -991,7 +996,7 @@ mod tests {
             &mut record,
             probe,
             floor_self_test,
-            |_, _, _| panic!("no flag asked for a trace"),
+            |_, _, _| panic!("the launch refuses before the trace is opened"),
         )
         .expect_err("the launch refuses");
         (refusal, record.record().capabilities.is_some())

@@ -352,7 +352,7 @@ pub enum Fixture {
     /// [ADR 0029]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0029-the-backend-grants-only-what-the-policy-asked-for.md
     NothingGranted,
     /// One confined launch of a shell that forks the probe, so that every denial is a
-    /// descendant's; then the run's denials, pulled from the platform's log outside.
+    /// descendant's; then the run's denials, read back outside.
     DescendantDenied,
     /// One launch per row, under a profile whose toolchain is a single root the row makes beside
     /// its target: a closure path beside a stale store path, a keg beside a decoy keg
@@ -472,7 +472,7 @@ pub enum Action {
     ///
     /// [spec §10.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#105-validation-tiers
     CheckDocument,
-    /// The command `explain --run` prints is run, and must return the denial of a read the probe,
+    /// `explain --run` must read back, out of the run's recording, the denial of a read the probe,
     /// forked by the confined child rather than being it, made of a decoy outside every grant
     /// ([spec §14.2]).
     ///

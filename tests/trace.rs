@@ -9,6 +9,7 @@
 mod common;
 
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 
 use common::{Fixture, os_bin};
 
@@ -47,6 +48,20 @@ fn a_traced_run_writes_its_denials_to_the_file_and_nothing_to_stderr() {
         (output.stdout, caps)
     };
     let (plain, untraced) = launch(false);
+    // Every run is recorded, flag or no flag, and the recording is no more readable by others than
+    // the record beside it.
+    let id = fx.run_ids().pop().expect("a record");
+    let record = fx.record(&id);
+    assert_eq!(record["denial_recording"]["state"], "drained", "{record}");
+    assert!(record["denial_trace"].is_null(), "{record}");
+    let recording = fx.runs().join(format!("{id}.denials"));
+    let mode = std::fs::metadata(&recording).expect("the recording").mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let recorded = std::fs::read_to_string(&recording).expect("the recording");
+    assert!(
+        recorded.contains(&format!("deny(1) file-read-data {decoy}")),
+        "{recorded}"
+    );
     let (seen, traced) = launch(true);
     let record = fx.record(&fx.run_ids().pop().expect("a record"));
     assert_eq!(record["denial_trace"], trace.to_str().unwrap());

@@ -200,7 +200,8 @@ not parse is refused as a launch, with a record ([#52](https://github.com/firefl
    profile ([§11.7](#117-self-integrity)), and the CWD lies inside a granted root.
 7. **Probe the mechanism** for every capability the resolved profile requires, and run the
    **floor self-test** ([§8.6](#86-the-floor-self-test)). If `--trace-denials` was given, run
-   the trace self-test ([§14.5](#145---trace-denials)).
+   the trace self-test ([§14.5](#145---trace-denials)). On macOS, start the run's **recording** in
+   every case ([§14.1](#141-the-run-record)).
 8. **Claim `exclusive` areas** with `flock` ([§5.4](#54-provisioned-areas)). A held lock is
    `refusal.area.busy`.
 9. **Provision** the run scratch and every area.
@@ -221,7 +222,8 @@ not parse is refused as a launch, with a record ([#52](https://github.com/firefl
     1. run revokers, while the proxy is still up;
     2. stop the proxy;
     3. remove ephemeral areas and the run scratch;
-    4. re-run the trace self-test if tracing ([§14.5](#145---trace-denials));
+    4. re-run the trace self-test if tracing ([§14.5](#145---trace-denials)), and on macOS drain
+       the recording;
     5. exit with the child's status.
 
     No teardown failure changes the exit status. Teardown failures go to the run record. Locks
@@ -1639,7 +1641,17 @@ The run record holds:
 - the unix-socket regime that applied ([§6.3](#63-credential-oracles));
 - minted `expires_at` values, never tokens;
 - the child's pid, the supervisor's own pid, and timestamps;
+- on macOS, the run's **denial tag** (`denial_tag`) and how far its **recording** can be vouched
+  for (`denial_recording`): `attached`, `drained`, or `unverified` with the reason;
 - teardown failures.
+
+On macOS every run's denials are recorded beside its record, in `runs/<run id>.denials`, streamed
+from the live kernel log as `--trace-denials` streams them ([§14.5](#145---trace-denials)), flag or
+no flag ([ADR 0035](adr/0035-macos-records-each-runs-denials-live.md)). The backend attaches
+the tag, `playpen-run-<run id>`, to the profile's default deny, and the kernel logs it with every
+denial in the confined tree, whatever the denied process's pid
+([#124](https://github.com/firefly-engineering/playpen/issues/124)). A recording that cannot be
+vouched for changes no exit status. It is evicted with its record.
 
 It is **opened before launch**, because the run that refuses is the one whose record is most
 wanted. It lives in playpen's own state directory: outside every workspace, not writable by any
@@ -1681,38 +1693,33 @@ reads it back out, and a surface whose job is to state facts must not report a c
    ([ADR 0030](adr/0030-the-hosts-own-trust-store-is-what-the-host-says-it-is.md),
    [§18](#18-named-residuals)) — and the unix-socket regime.
 
-`explain` launches nothing. `explain --run <id>` replays a stored record and prints the exact
-platform command that pulls that run's denials — every process in its tree, not only the child —
-in both forms (`denials`
-in `--json`, beside the record's own fields):
+`explain` launches nothing. `explain --run <id>` replays a stored record and states that run's
+denials — those of every process in its tree, not only the child — in both forms (`denials` in
+`--json`, beside the record's own fields):
 
-- **macOS**: `/usr/bin/log show --start '<launched>' --end '<ended>' --predicate 'sender ==
-  "Sandbox" AND eventMessage CONTAINS "playpen-run-<run id>"'`, the window widened to whole
-  seconds and by five more either side, and given in UTC, and `--end` omitted for a run with no
-  end. The margin is for the unified log's own clock, which stamps a denial from a different time
-  base from the wall clock the record reads, and on a CI runner logged a descendant's denial
-  before the record's launch time
-  ([#142](https://github.com/firefly-engineering/playpen/issues/142)). The backend attaches the
-  run's **denial tag**, `playpen-run-<run id>`, to the profile's default deny, and the kernel logs
-  it with every denial in the confined tree, whatever the denied process's pid
-  ([#124](https://github.com/firefly-engineering/playpen/issues/124)); the record holds the tag
-  (`denial_tag`). A record written before runs were tagged holds none, and its command filters on
-  `"(<pid>)"` instead, which matches the child's own denials only. `/usr/bin/log` by path, because
-  `log` is a zsh builtin.
+- **macOS**: the denials themselves, read from the run's **recording**
+  ([§14.1](#141-the-run-record), [ADR 0035](adr/0035-macos-records-each-runs-denials-live.md)): in
+  `--json` an array with one string per denial, and in the human form a count and one `denied` line
+  each. They are not pulled from the unified log afterwards, because macOS does not reliably keep
+  them ([#162](https://github.com/firefly-engineering/playpen/issues/162)). A recording that
+  drained is complete. One of a run still going holds what has come through so far, and the human
+  form says so. Any other recording, and a record written before runs were recorded, is the fault
+  `bug.recording.unverified`, naming why and where what did come through is: an empty or short list
+  would read as "nothing was denied". The fault follows the rest of the record, whose `denials` is
+  then `unverified`, or `null` in `--json`.
 - **Linux**: `journalctl --no-pager -o cat --since=@<launched> _TRANSPORT=audit
   --until=@<ended> | grep -F 'domain=<id>'`, with `--until` omitted for a run with no end. The
   filter is the Landlock **domain id**, which covers the whole confined tree where a pid covers
   one process; the journal has no field holding it, so the filter is a fixed string the operator
-  runs, as macOS's `CONTAINS` predicate is. The window is cut to whole seconds, which is the
-  resolution `--since` and `--until` take, and needs no **skew** margin beyond that, unlike macOS:
-  journald stamps an entry from `CLOCK_REALTIME`, the same clock the record's timestamps come
-  from, where the unified log has a time base of its own.
+  runs. The window is cut to whole seconds, which is the resolution `--since` and `--until` take,
+  and needs no **skew** margin beyond that: journald stamps an entry from `CLOCK_REALTIME`, the
+  same clock the record's timestamps come from.
   - The record holds a domain id only for a run that was **traced** ([§14.5](#145---trace-denials)):
     the id is learnt by reading the journal, which an untraced run never does. So an untraced
     run's command is `null`, which is the honest answer rather than a query that would return
     every run's denials.
 
-A run that never launched has no command. The run id appears on every refusal line, and
+A run that never launched has no denials to state. The run id appears on every refusal line, and
 `explain --list` lists recent runs, most recent first. A run the ring does not hold, or an id that
 is not a run id, is `refusal.run.unknown`
 ([#52](https://github.com/firefly-engineering/playpen/issues/52)).
@@ -1765,14 +1772,17 @@ Where the platform cannot provide a trace, the **flag** is refused before launch
 naming *which* precondition failed. That refusal is scoped to the flag, not to the run.
 
 - **macOS**: there are no preconditions. Denials come from the kernel log, streamed with
-  `log stream` filtered on the run's denial tag ([§14.2](#142-playpen-explain)), so the whole
-  confined tree is traced. playpen drains the stream and writes one line per denial,
+  `log stream` filtered on the run's denial tag ([§14.1](#141-the-run-record)), so the whole
+  confined tree is traced. The one stream feeds the run's recording and, with the flag,
+  the file. playpen drains the stream and writes one line per denial,
   `<timestamp> Sandbox: cat(47295) deny(1) file-read-data …`, and nothing of the stream's own.
   The stream starts before the fork, because it shows nothing logged before it attached.
   Attaching and draining are **observed**, as the Linux channel self-test observes its channel:
   playpen provokes a denial of its own under the run's tag, a **mark**, and waits for it to come
   through, before the fork and again after the agent exits, with a **2 s** budget each. A mark
-  that never comes, or a stream that does not last the run, marks the trace **unverified**.
+  that never comes, a stream that does not last the run, or its notice that it dropped messages,
+  marks the trace **unverified**. The
+  stream ends with playpen, however playpen ends, and a `^C` at the terminal does not end it.
 - **Linux**: the trace comes from Landlock audit records in the system journal. Its
   preconditions, in order:
 
@@ -1926,7 +1936,7 @@ Measured on macOS 26.5 and source-read for Linux
 | Block Keychain / agent sockets | yes (Mach allow-list; unix sockets via the fork) | abstract sockets: ABI 6; pathname sockets: ABI 9 (via the fork) |
 | Nestable | **no**: a nested `sandbox_init` returns `EPERM` | stacks (Landlock layers intersect) |
 | Denial errno | `EPERM` | `EACCES`, `EXDEV`, `EPERM` (+ `ENOSYS` if a user-notify supervisor dies) |
-| Out-of-band denial log | kernel log, free | Landlock audit: ABI 7 (6.15+), with preconditions ([§14.5](#145---trace-denials)) |
+| Out-of-band denial log | live kernel log, no preconditions; not reliably persisted ([§14.1](#141-the-run-record)) | Landlock audit: ABI 7 (6.15+), with preconditions ([§14.5](#145---trace-denials)) |
 | Policy size limit | **65,535 bytes** in one compiled data object, which holds the granted paths less what neighbouring paths share (measured on macOS 26.6: about 10 bytes a root for names differing only at their end, about 210 for 200-character names differing from the first) | none practical |
 | Deprecated | yes, since 2017, with **no supported successor** | no |
 
@@ -1968,7 +1978,7 @@ asymmetry is *unassertable*, never that its row lives elsewhere.
 | 1 | unix-socket credential oracles: denied on every macOS version, on Linux only from Landlock ABI 9 | macOS | `N-unix-socket` (skipped by name on Linux below ABI 9) |
 | 2 | the mechanism's deprecation clock | Linux | — |
 | 3 | the compiled-profile ceiling | Linux | `R-ceiling` (`n/a` on Linux) |
-| 4 | denial visibility: zero preconditions on macOS, four on Linux. Partly permanent: macOS's channel is certifiable *a priori*, Linux's only *a posteriori* | macOS | `R-trace-denials` (`n/a` on macOS); `P-denial-tree` (`n/a` on Linux) |
+| 4 | denial visibility: zero preconditions on macOS, four on Linux, and every macOS run is recorded where Linux needs the flag. Neither channel is certifiable *a priori*: macOS's log does not reliably keep a denial, so it is read live and observed to attach and to drain ([ADR 0035](adr/0035-macos-records-each-runs-denials-live.md)) | macOS | `R-trace-denials` (`n/a` on macOS); `P-denial-tree` (`n/a` on Linux) |
 | 5 | user namespaces (Chromium's nested userns) are Linux's | — | `P-unshare` (`n/a` on macOS) |
 | 6 | the parent-death signal that stops an agent outliving its supervisor. Permanent: after `exec` only a kernel mechanism can do this, and macOS has none. Narrows [§18](#18-named-residuals) item 4 to macOS | Linux | `the_agent_does_not_outlive_a_killed_supervisor`, transparency (`n/a` on macOS) |
 | 7 | signal **origin** is readable: `sigwaitinfo`'s `si_code` is `SI_KERNEL` for a tty keypress and `SI_USER` for a `kill`, where macOS reports `0` for both with `si_pid` set in both. Two live consequences, both macOS-only: a direct `kill -INT` to a foreground playpen is silently dropped, and `SIGTTIN`/`SIGTTOU` reach the agent twice, because the foreground proxy macOS falls back to is *inverted* for exactly those two — a process receiving one is by definition in a background group | Linux | `a_signal_sent_straight_to_a_foreground_playpen_is_forwarded`, transparency (`n/a` on macOS) |
@@ -2125,7 +2135,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
 | `P-system-curl` | positive | `/usr/bin/curl`, confined, completes an HTTPS request to a routed host, which arrives authenticated: the floor holds what the system libcurl reads before it makes a request | both; skip `skip.host.no-system-curl` |
 | `P-timezone` | positive | `date +%Z` prints inside what it prints outside. A host whose zone is UTC passes it vacuously | macOS (`n/a` Linux) |
-| `P-denial-tree` | positive | a denial by a process the confined child **forked** is returned by the command `explain --run` prints; checked outside first against the log, found by the decoy's path. A log slower than a deadline is a setup failure | macOS (`n/a` Linux) |
+| `P-denial-tree` | positive | a denial by a process the confined child **forked** is in the run's recording, as `explain --run` reads it back; checked outside first against the harness's own live log stream, found by the decoy's path. A log slower than a deadline, or a recording it leaves `bug.recording.unverified`, is a setup failure | macOS (`n/a` Linux) |
 | `P-pty` | positive | the probe allocates a pseudo-terminal, a child it starts writes a line through the slave, and the line comes back on the master | macOS (`n/a` Linux) |
 | `P-unshare` | positive | the **nested** `CLONE_NEWUSER` → `CLONE_NEWPID\|CLONE_NEWNET` sequence succeeds inside; checked outside first, else `skip.host.userns-restricted` | Linux (`n/a` macOS) |
 | `P-open-bypass` | positive | asserted as a **pair** against one destination: the request through the proxy arrives authenticated, and the one that bypasses it arrives **unauthenticated**. Either half alone passes on a build the other catches — injecting into nothing, and a real secret having reached the child's environment. The probe chooses each leg explicitly, since `NO_PROXY` holds `localhost` | both |
@@ -2509,7 +2519,7 @@ because §14.3's rule holds here too — a caller meeting a crash should be able
 |---|---|
 | `bug.status.no-child` † | playpen's wait for a child it forked — the agent, or the floor self-test's canary — failed with `ECHILD`: something reaped it behind playpen's back |
 | `bug.status.unreadable` † | that wait failed for any other reason, which means the call itself was wrong |
-| `bug.log.unpersisted` † | interim ([#167](https://github.com/firefly-engineering/playpen/issues/167), until [#162](https://github.com/firefly-engineering/playpen/issues/162)): macOS's unified log did not keep a provoked Sandbox denial, so `explain --run`'s `log show` query would answer emptily |
+| `bug.recording.unverified` † | `explain --run` on macOS was asked for denials whose recording cannot be vouched for: the log stream was not seen to attach, to last the run or to drain, or said it dropped messages, a denial could not be written, or the run was launched before runs were recorded ([ADR 0035](adr/0035-macos-records-each-runs-denials-live.md)). Unlike the two above it may be the host's doing, and it ends `explain`, never a run |
 
 **Deliberately absent:** `refusal.flag.*` was never minted, and `required` was dropped
 ([#27](https://github.com/firefly-engineering/playpen/issues/27)). There is no
@@ -2517,7 +2527,10 @@ because §14.3's rule holds here too — a caller meeting a crash should be able
 and no catch-all backend code: a backend failure that maps to no listed code is a playpen bug.
 `refusal.workspace.worktree-on-read-root` was retired by
 [#74](https://github.com/firefly-engineering/playpen/issues/74): nothing in a workspace can say that an
-area is a worktree, so nothing could produce it. `refusal.state.collision` was retired by
+area is a worktree, so nothing could produce it. `bug.log.unpersisted` was interim
+([#167](https://github.com/firefly-engineering/playpen/issues/167)) and was retired by
+[#162](https://github.com/firefly-engineering/playpen/issues/162), with the `log show` command it
+guarded. `refusal.state.collision` was retired by
 [#158](https://github.com/firefly-engineering/playpen/issues/158) while every kind in the table
 imported, and brought back by [#177](https://github.com/firefly-engineering/playpen/issues/177)
 with `agy`, which does not. `refusal.process.wait` was
@@ -2611,7 +2624,7 @@ Choices this spec made that no ticket decided. **Reviewed and accepted** in
   `$XDG_STATE_HOME/playpen/` when that is an absolute path, else `~/.local/state/playpen/`, on
   both platforms, as [§10.1](#101-location) reads `$XDG_CONFIG_HOME`. A relative value of
   either variable is ignored, as the XDG base directory specification requires. Run records are
-  `runs/<run id>.json` beneath it. Neither variable naming an absolute path is
+  `runs/<run id>.json` beneath it, and recordings `runs/<run id>.denials`. Neither variable naming an absolute path is
   `refusal.state.io`.
 - **C8. Row ids.** These were taken from [#29](https://github.com/firefly-engineering/playpen/issues/29)'s
   report. The rows added by later tickets (`N-keg-decoy`, `N-endpoint`, `N-endpoint-no-leg`,

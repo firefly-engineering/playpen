@@ -60,6 +60,12 @@ const STAGING_EXT: &str = "tmp";
 ///
 /// [ADR 0028]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0028-the-run-record-ring-evicts-history-and-never-a-live-run.md
 const LOCK_EXT: &str = "lock";
+/// The extension of the **recording** of a run's denials, on a platform that keeps one
+/// ([ADR 0035]). Beside the record, so it is as unreachable from inside the boundary, and evicted
+/// with it.
+///
+/// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
+const RECORDING_EXT: &str = "denials";
 
 /// playpen's state directory ([spec Appendix C], item C7): `$XDG_STATE_HOME/playpen`, else
 /// `$HOME/.local/state/playpen`. A relative value is invalid and ignored, as the XDG base
@@ -237,9 +243,17 @@ pub struct Record {
     pub ended_at_unix_ms: Option<u64>,
     /// The tag the child's tree logs its denials with, where the platform logs one
     /// ([`crate::backend::denial_tag`]). Additive, so a record written before runs were tagged
-    /// still reads: it holds none, and its denials are found by the child's pid alone.
+    /// still reads.
     #[serde(default)]
     pub denial_tag: Option<String>,
+    /// How far this run's **recording** can be vouched for ([ADR 0035]), where the platform keeps
+    /// one: the denials themselves are in the file beside the record ([`recording_path`]).
+    /// Additive, so a record written before runs were recorded still reads: it holds none, and
+    /// what its run was denied is unknown.
+    ///
+    /// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
+    #[serde(default)]
+    pub denial_recording: Option<RecordingState>,
     /// Which regime denied a unix-socket **credential oracle** on this host ([spec §6.3]).
     ///
     /// Recorded **outward only** — here and in `playpen explain`, never in the manifest — because
@@ -325,6 +339,22 @@ pub struct Record {
     /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
     #[serde(default)]
     pub lapsed: Vec<String>,
+}
+
+/// How far a run's recording of its denials can be vouched for ([ADR 0035]). Only
+/// [`RecordingState::Drained`] says the list is whole, and it is written only once the drain was
+/// observed, so a playpen that died without tearing down leaves a recording that claims nothing.
+///
+/// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum RecordingState {
+    /// The stream was seen to attach before the fork, and has not been seen to drain.
+    Attached,
+    /// It was seen to attach and, after the run, to drain: the recording is complete.
+    Drained,
+    /// It was not seen to attach, to last the run, or to drain, or a denial could not be written.
+    Unverified { why: String },
 }
 
 /// One minted credential as recorded: enough to answer "why did the push stop working" — the
@@ -467,6 +497,7 @@ impl RunRecord {
             supervisor_pid: Some(unsafe { libc::getpid() }),
             ended_at_unix_ms: None,
             denial_tag: None,
+            denial_recording: None,
             unix_socket_regime: None,
             denial_trace: None,
             denial_trace_unverified: None,
@@ -543,6 +574,12 @@ impl RunRecord {
     /// [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
     pub fn unix_socket_regime(&mut self, regime: &crate::mechanism::Regime) {
         self.record.unix_socket_regime = Some(regime.stated().to_owned());
+    }
+
+    /// How far this run's recording of its denials can be vouched for now, `None` where the
+    /// platform keeps none.
+    pub fn recording(&mut self, recording: Option<RecordingState>) {
+        self.record.denial_recording = recording;
     }
 
     /// The file this run's denials are being traced into ([spec §14.5]). Written before the fork,
@@ -691,6 +728,34 @@ pub fn read(state: Option<&Path>, id: &RunId) -> Result<Record, Refusal> {
     decode(&bytes).map_err(|e| io_refusal("read the run record", &path, e))
 }
 
+/// Whether run `id` is still going. Ask before [`read`]ing its record: a run that ends between the
+/// two then reads as a live one that has ended, where the other order would read as a dead one
+/// that never did.
+pub fn is_running(state: Option<&Path>, id: &RunId) -> Result<bool, Refusal> {
+    Ok(is_live(&runs_dir(state)?, id))
+}
+
+/// Where the denials of run `id` are recorded, on a platform that records them.
+pub fn recording_path(state: &Path, id: &RunId) -> PathBuf {
+    state.join(RUNS).join(format!("{id}.{RECORDING_EXT}"))
+}
+
+/// What begins a line of a trace or a recording that says why it may be missing denials. No denial
+/// begins so: each begins with its timestamp.
+pub const UNVERIFIED: &str = "# playpen: unverified: ";
+
+/// Create the recording of run `id`, empty and owner-only. playpen's own state, so a failure is
+/// `refusal.state.io`, as the record's own is.
+pub fn create_recording(state: &Path, id: &RunId) -> Result<File, Refusal> {
+    let path = recording_path(state, id);
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| io_refusal("create the recording of the run's denials", &path, e))
+}
+
 /// Every record in the ring, most recent first. A record that cannot be read is left out: the
 /// ring is a debugging aid, and one unreadable entry, such as another playpen's format, must not
 /// hide the rest. A store not yet created holds no runs.
@@ -710,7 +775,7 @@ pub fn list(state: Option<&Path>) -> Result<Vec<Record>, Refusal> {
 }
 
 /// Keep the `keep` most recent **ended** runs in `runs`, plus every live run, and remove the rest
-/// along with each removed run's sidecar and any staging file a crash left behind for it
+/// along with each removed run's sidecar, its recording and any staging file a crash left behind for it
 /// ([ADR 0028]). Returns the runs it evicted, so their caller can remove what else they left.
 ///
 /// Eviction used to order by start time, which is a ULID's key and the opposite of what a
@@ -743,7 +808,7 @@ fn evict(runs: &Path, keep: usize) -> Vec<RunId> {
         let path = entry.path();
         // A live run's staging file has no legitimate remover, so the sweep is scoped to the runs
         // being evicted rather than to everything older than a cutoff.
-        let ours = run_of(&path, &[RECORD_EXT, STAGING_EXT, LOCK_EXT])
+        let ours = run_of(&path, &[RECORD_EXT, STAGING_EXT, LOCK_EXT, RECORDING_EXT])
             .is_some_and(|id| evicted.contains(id.as_str()));
         if ours {
             let _ = std::fs::remove_file(&path);
@@ -1357,7 +1422,8 @@ mod tests {
     }
 
     /// A sidecar left beside an ended record — ADR 0024's fault path ends by `abort` and runs no
-    /// destructor — is removed by eviction, which is the second of the two removers.
+    /// destructor — is removed by eviction, which is the second of the two removers. So is the
+    /// recording of the run's denials, which has no other.
     #[test]
     fn eviction_removes_a_sidecar_the_run_could_not() {
         let runs = tempfile::TempDir::new().expect("runs");
@@ -1365,6 +1431,7 @@ mod tests {
         let faulted = id_at(1);
         plant(runs, &format!("{faulted}.json"));
         plant(runs, &format!("{faulted}.lock"));
+        plant(runs, &format!("{faulted}.denials"));
         plant(runs, &format!("{}.json", id_at(2)));
         // Nothing holds the planted sidecar's lock, so the run reads as dead despite it.
         assert!(!is_live(runs, &faulted));

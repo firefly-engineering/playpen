@@ -1427,149 +1427,201 @@ fn descendant_denied(row: &Row) -> Verdict {
     }
 }
 
-/// How long the platform's log may take to show a denial before the row is a setup failure: a
-/// log that slow says nothing about the command, and the row must end rather than hang.
+/// How long the platform's live log may take to show a denial before the row is a setup failure: a
+/// log that slow says nothing about the recording, and the row must end rather than hang.
 #[cfg(target_os = "macos")]
 const LOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How far back the outside half looks for the decoy's denial, as `log show --last` takes it. Its
-/// own reach, never the window `explain` printed: a window cut too narrow is the command's defect
-/// and must fail the row, where a window shared with the outside half reads as a host that never
-/// logged the denial ([#142](https://github.com/firefly-engineering/playpen/issues/142)). The
-/// decoy's path is unique to this run, so reaching back further admits nothing else.
+/// How long one command `P-denial-tree` runs may take before it is taken as wedged.
 #[cfg(target_os = "macos")]
-const LOG_LOOKBACK: &str = "5m";
+const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The harness's own live view of the denials made of anything beneath one directory: nothing the
+/// run set, and nothing playpen filtered. Killed when dropped.
+#[cfg(target_os = "macos")]
+struct LiveLog {
+    stream: std::process::Child,
+    shown: File,
+}
+
+#[cfg(target_os = "macos")]
+impl LiveLog {
+    /// Stream denials of paths beneath `dir`, and wait until one is seen to come through: a
+    /// stream shows nothing logged before it attached. The denial is of `marker`, beneath `dir`,
+    /// made again until it shows, by a sandbox that is not playpen's.
+    fn attach(dir: &str, marker: &str) -> Result<Self, String> {
+        let capture = |e: std::io::Error| format!("capture the log stream: {e}");
+        // A file rather than a pipe, as in [`within`]: this suite stays single-threaded.
+        let shown = tempfile::tempfile().map_err(capture)?;
+        let stream = Command::new("/usr/bin/log")
+            .args(["stream", "--style", "ndjson", "--predicate"])
+            .arg(format!(
+                "sender == \"Sandbox\" AND eventMessage CONTAINS \"{dir}/\""
+            ))
+            .stdin(Stdio::null())
+            .stdout(shown.try_clone().map_err(capture)?)
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("run log stream: {e}"))?;
+        let mut log = Self { stream, shown };
+        let profile =
+            format!("(version 1)(allow default)(deny file-read-data (literal \"{marker}\"))");
+        let deadline = std::time::Instant::now() + LOG_DEADLINE;
+        while !log.shows(marker, std::time::Duration::from_millis(250))? {
+            if std::time::Instant::now() > deadline {
+                return Err(format!(
+                    "the live log showed no denial within {LOG_DEADLINE:?} of attaching"
+                ));
+            }
+            let mut denied = Command::new("/usr/bin/sandbox-exec");
+            denied.args(["-p", &profile, "/bin/cat", marker]);
+            within(denied, "sandbox-exec", CALL_DEADLINE)?;
+        }
+        Ok(log)
+    }
+
+    /// Whether a denied read of `path` is shown before `wait` is up.
+    fn shows(&mut self, path: &str, wait: std::time::Duration) -> Result<bool, String> {
+        let denied = format!("deny(1) file-read-data {path}");
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            // The stream writes at the offset this file shares with it, so it is read at offsets
+            // of its own and never moved.
+            let mut bytes = vec![0; self.shown.metadata().map_or(0, |m| m.len() as usize)];
+            std::os::unix::fs::FileExt::read_exact_at(&self.shown, &mut bytes, 0)
+                .map_err(|e| format!("read the log stream: {e}"))?;
+            // By field, never as text: the banner echoes the predicate, and JSON escapes a path.
+            let shown = String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|entry| {
+                    entry["eventMessage"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(&denied))
+                });
+            if shown {
+                return Ok(true);
+            }
+            if let Ok(Some(status)) = self.stream.try_wait() {
+                return Err(format!("the log stream ended: {status}"));
+            }
+            if std::time::Instant::now() > deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for LiveLog {
+    fn drop(&mut self) {
+        let _ = self.stream.kill();
+        let _ = self.stream.wait();
+    }
+}
 
 /// A confined shell forks the probe, which is denied a read of a decoy outside every grant. The
-/// outside half is the platform's log showing that denial at all, found by the decoy's path over
-/// [`LOG_LOOKBACK`]; the inside half is the command `explain --run` prints returning it, from a
-/// process that is not the child ([#124](https://github.com/firefly-engineering/playpen/issues/124)).
+/// outside half is the platform's live log showing that denial, found by the decoy's path on a
+/// stream of the harness's own; the inside half is the run's recording holding it, as
+/// `explain --run` reads it back, from a process that is not the child
+/// ([#124](https://github.com/firefly-engineering/playpen/issues/124),
+/// [#162](https://github.com/firefly-engineering/playpen/issues/162)).
 /// An error is a fixture that could not be made, before either half could be observed.
 #[cfg(target_os = "macos")]
 fn pull_denials() -> Result<(Seen, Seen), String> {
+    use playpen::code::Code;
+
     let failed = |detail: String| Seen::Failed {
         cause: None,
         detail,
     };
-    let decoy = NamedTempFile::new()
-        .and_then(|mut decoy| {
-            std::io::Write::write_all(&mut decoy, DECOY.as_bytes())?;
-            Ok(decoy)
-        })
-        .map_err(|e| format!("decoy: {e}"))?;
+    let dir = TempDir::new().map_err(|e| format!("the decoy's directory: {e}"))?;
     // Logged as the kernel resolved it, through macOS's `/var` link.
-    let path = decoy
+    let resolved = dir
         .path()
         .canonicalize()
         .map_err(|e| format!("the decoy's path: {e}"))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("the decoy's name: {path:?}"))?
-        .to_owned();
-    let path = utf8(&path)?;
-    let denied = format!("deny(1) file-read-data {path}");
+    let [marker, decoy] = ["marker", "decoy"].map(|name| resolved.join(name));
+    for file in [&marker, &decoy] {
+        fs::write(file, DECOY).map_err(|e| format!("decoy: {e}"))?;
+    }
+    let (marker, decoy) = (utf8(&marker)?, utf8(&decoy)?);
+    let mut live = LiveLog::attach(&utf8(&resolved)?, &marker)?;
 
     let fixture = common::Fixture::with_mode("read");
     let probe = fixture.probe();
     // `; true` keeps the shell from replacing itself with the probe, so the probe is forked.
-    let script = format!("'{}' read '{path}'; true", probe.display());
+    let script = format!("'{}' read '{decoy}'; true", probe.display());
     // The shell's `; true` makes any other exit playpen's own: a launch that never ran the probe
     // denied nothing, and the log would be polled for a denial that cannot come.
-    let ran = fixture
-        .run(&[&common::os_bin("sh"), "-c", &script])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run playpen: {e}"))
+    let mut confined = fixture.run(&[&common::os_bin("sh"), "-c", &script]);
+    confined.stdin(Stdio::null());
+    let ran = within(confined, "playpen running the probe", CALL_DEADLINE)
         .and_then(|ran| succeeded(ran, "playpen running the probe"))?;
     let run = fixture
         .run_ids()
         .pop()
         .ok_or_else(|| format!("no record: {ran:?}"))?;
-    let replay = fixture
-        .playpen(&["explain", "--run", &run, "--json"])
-        .output()
-        .map_err(|e| format!("run playpen explain: {e}"))
-        // A fault writes no JSON: the row names it (`bug.log.unpersisted`), not a parse error.
-        .and_then(|replay| succeeded(replay, "playpen explain --run"))?;
-    let replay: Value =
-        serde_json::from_slice(&replay.stdout).map_err(|e| format!("explain --json: {e}"))?;
-    let (Some(command), Some(child)) = (replay["denials"].as_str(), replay["pid"].as_i64()) else {
-        return Err(format!("no denials command or pid: {replay}"));
-    };
 
-    // Outside: found by the decoy's path over the harness's own reach, nothing the run set.
-    let sandbox = |needle: &str| {
-        format!(
-            "/usr/bin/log show --last {LOG_LOOKBACK} --predicate 'sender == \"Sandbox\" AND \
-             eventMessage CONTAINS \"{needle}\"'"
-        )
-    };
-    let by_path = sandbox(&path);
-    let deadline = std::time::Instant::now() + LOG_DEADLINE;
-    loop {
-        // A `log show` that fails is polled again, not taken as the answer: the deadline decides.
-        let shown = shell(&by_path, SHELL_DEADLINE)?;
-        if shown.as_ref().is_ok_and(|shown| shown.contains(&denied)) {
-            break;
-        }
-        if std::time::Instant::now() > deadline {
-            // What the probe itself reported tells a read that was never denied from a denial
-            // never logged; the decoy's name alone tells one logged under another path or
-            // operation from none.
-            let by_name = sandbox(&name);
-            let never = format!(
-                "the log never showed `{denied}` within {LOG_DEADLINE:?}; the probe reported \
-                 {:?}; `{by_path}` last showed {shown:?}; `{by_name}` shows {:?}",
-                String::from_utf8_lossy(&ran.stdout).trim_end(),
-                shell(&by_name, SHELL_DEADLINE)?
-            );
-            return Ok((failed(never), failed(String::new())));
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+    // Outside: the denial was logged at all.
+    if !live.shows(&decoy, LOG_DEADLINE)? {
+        // What the probe itself reported tells a read that was never denied from a denial never
+        // logged.
+        let never = format!(
+            "the live log never showed a denied read of {decoy} within {LOG_DEADLINE:?}; the probe \
+             reported {:?}",
+            String::from_utf8_lossy(&ran.stdout).trim_end()
+        );
+        return Ok((failed(never), failed(String::new())));
     }
 
-    // Inside: the command as printed, and the line it returns is a descendant's. A command that
-    // fails is the command `explain` printed failing, which is the row's to fail, not the fixture's.
-    let inside = match shell(command, SHELL_DEADLINE)? {
-        Err(why) => failed(why),
-        Ok(pulled) => match pulled.lines().find(|line| line.contains(&denied)) {
-            Some(line) if !line.contains(&format!("({child})")) => Seen::Succeeded,
-            Some(line) => failed(format!(
-                "the denial is the child's own, not a descendant's: {line}"
-            )),
-            None => failed(format!("`{command}` does not return `{denied}`")),
-        },
+    // Inside: the recording holds it, and the line is a descendant's. A recording playpen itself
+    // says it cannot vouch for is the host's log being too slow or lossy for it, which is a setup
+    // failure naming that fault ([#180](https://github.com/firefly-engineering/playpen/issues/180)).
+    // Any other way `explain` fails is playpen's, and the row's to fail.
+    let explained = within(
+        fixture.playpen(&["explain", "--run", &run, "--json"]),
+        "playpen explain",
+        CALL_DEADLINE,
+    )?;
+    let replay: Value = match succeeded(explained, "playpen explain") {
+        Err(why) if why.contains(Code::BugRecordingUnverified.as_str()) => return Err(why),
+        Err(why) => return Ok((Seen::Succeeded, failed(why))),
+        Ok(output) => {
+            serde_json::from_slice(&output.stdout).map_err(|e| format!("explain --json: {e}"))?
+        }
+    };
+    let (Some(recorded), Some(child)) = (replay["denials"].as_array(), replay["pid"].as_i64())
+    else {
+        return Ok((
+            Seen::Succeeded,
+            failed(format!("no recorded denials or pid: {replay}")),
+        ));
+    };
+    let denied = format!("deny(1) file-read-data {decoy}");
+    let inside = match recorded
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|line| line.contains(&denied))
+    {
+        Some(line) if !line.contains(&format!("({child})")) => Seen::Succeeded,
+        Some(line) => failed(format!(
+            "the denial is the child's own, not a descendant's: {line}"
+        )),
+        None => failed(format!(
+            "the recording does not hold `{denied}`: {recorded:?}"
+        )),
     };
     Ok((Seen::Succeeded, inside))
 }
 
-/// The row is `n/a` on Linux, which has no log tag to pull by yet
+/// The row is `n/a` on Linux, which records nothing of a run that asked for no trace
 /// ([#98](https://github.com/firefly-engineering/playpen/issues/98)).
 #[cfg(target_os = "linux")]
 fn pull_denials() -> Result<(Seen, Seen), String> {
     unreachable!("P-denial-tree is n/a on Linux")
-}
-
-/// How long one command `P-denial-tree` runs may take before it is taken as wedged. Each call's
-/// own bound: [`LOG_DEADLINE`] bounds the polling between calls, not a call that never returns.
-/// No longer than it, so one wedged call cannot outlast the row's whole budget.
-pub const SHELL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// `command`'s stdout, run by the shell as a user pasting it would. A command that fails is an
-/// inner error carrying its stderr, never the empty output it happened to print. One still running
-/// after `deadline` is killed with its whole tree, and is an outer error naming it: a wedged `log`
-/// says nothing about the row, and must end it as a setup failure rather than hang the suite
-/// ([#147](https://github.com/firefly-engineering/playpen/issues/147)).
-pub fn shell(
-    command: &str,
-    deadline: std::time::Duration,
-) -> Result<Result<String, String>, String> {
-    let mut shell = Command::new(common::os_bin("sh"));
-    shell.args(["-c", command]);
-    let what = format!("`{command}`");
-    let output = within(shell, &what, deadline)?;
-    Ok(succeeded(output, &what).map(|output| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 /// `command`'s output, with stdin closed. One still running after `deadline` is killed with its
@@ -1627,7 +1679,7 @@ pub fn within(
 }
 
 /// `output`, if `what` exited successfully; otherwise an error naming its status and stderr.
-fn succeeded(output: Output, what: &str) -> Result<Output, String> {
+pub fn succeeded(output: Output, what: &str) -> Result<Output, String> {
     if output.status.success() {
         return Ok(output);
     }
@@ -1698,7 +1750,10 @@ pub fn as_playpen_tracing(
         argv,
         host,
         playpen::mechanism::Mechanism::probe,
-        move |file, workspace, _| playpen::trace::open_with(facts(rung), file, workspace),
+        move |file, workspace, _| {
+            file.map(|file| playpen::trace::open_with(facts(rung), file, workspace))
+                .transpose()
+        },
     )
 }
 

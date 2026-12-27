@@ -99,3 +99,8 @@ itself broken, which is the uncontrolled version of the teardown this ADR delibe
   the code. Its one entry is `refusal.proxy.bind`. The prefix split above still stands: a fault is
   not a refusal, so the ledger is no place for one, and an entry for a code that is no refusal
   fails the gate._
+- _Amended by [ADR 0035](0035-macos-records-each-runs-denials-live.md): **a fault can also be an
+  answer `explain` cannot give.** `bug.recording.unverified` says that what a macOS run was denied
+  cannot be told. Unlike the faults above it can be provoked, by the host's log or by killing
+  playpen, and it ends `explain` rather than a run. It is a fault for this ADR's own reason: every
+  other answer available would be a lie._
