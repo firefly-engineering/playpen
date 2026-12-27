@@ -24,8 +24,13 @@ use crate::refusal::Refusal;
 /// [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
 #[cfg(target_os = "macos")]
 pub fn denial_tag(run: &RunId) -> Option<String> {
-    Some(format!("playpen-run-{run}"))
+    Some(format!("{DENIAL_TAG_PREFIX}{run}"))
 }
+
+/// What every run's [`denial_tag`] begins with, so that one stream can be told to pass the denials
+/// of all of a user's runs ([#221](https://github.com/firefly-engineering/playpen/issues/221)).
+#[cfg(target_os = "macos")]
+pub const DENIAL_TAG_PREFIX: &str = "playpen-run-";
 
 /// Landlock has no message to attach to a denial. Linux finds a run's denials by the Landlock
 /// domain id instead ([#98](https://github.com/firefly-engineering/playpen/issues/98)).

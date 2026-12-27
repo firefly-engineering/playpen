@@ -1773,17 +1773,21 @@ Where the platform cannot provide a trace, the **flag** is refused before launch
 naming *which* precondition failed. That refusal is scoped to the flag, not to the run.
 
 - **macOS**: there are no preconditions. Denials come from the kernel log, streamed with
-  `log stream` filtered on the run's denial tag ([§14.1](#141-the-run-record)), so the whole
-  confined tree is traced. The one stream feeds the run's recording and, with the flag,
-  the file. playpen drains the stream and writes one line per denial,
+  `log stream`, whose lines are told by the run's denial tag ([§14.1](#141-the-run-record)), so the
+  whole confined tree is traced. One stream feeds the run's recording and, with the flag, the file.
+  One `log stream` serves all of the user's runs ([ADR 0035](adr/0035-macos-records-each-runs-denials-live.md)):
+  it belongs to a detached streamer process that the first run starts, which listens on a socket in
+  the state directory, hands each run the lines tagged for it and ends a few seconds after the last
+  run leaves. If the streamer dies, every run joined to it is **unverified** from that point, and
+  the next run starts a new one. playpen drains the stream and writes one line per denial,
   `<timestamp> Sandbox: cat(47295) deny(1) file-read-data …`, and nothing of the stream's own.
   The stream starts before the fork, because it shows nothing logged before it attached.
   Attaching and draining are **observed**, as the Linux channel self-test observes its channel:
   playpen provokes a denial of its own under the run's tag, a **mark**, and waits for it to come
   through, before the fork and again after the agent exits, with a **2 s** budget each. A mark
   that never comes, a stream that does not last the run, or its notice that it dropped messages,
-  marks the trace **unverified**. The
-  stream ends with playpen, however playpen ends, and a `^C` at the terminal does not end it.
+  marks the trace **unverified**. The stream ends with its last run, however that run ends, and a
+  `^C` at the terminal does not end it.
 - **Linux**: the trace comes from Landlock audit records in the system journal. Its
   preconditions, in order:
 

@@ -26,4 +26,4 @@ pub use linux::{Channel, Facts, LOGGING_ABI, SelfTest, Tracing, open, open_with}
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{Tracing, open};
+pub use macos::{Tracing, open, streamer};
