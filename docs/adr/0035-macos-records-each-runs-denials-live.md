@@ -89,3 +89,10 @@ would be missing for exactly the runs it is wanted for. The operator who does kn
 - **The recording is evicted with its record** and lives in the same directory, so it is as
   unreachable from inside the boundary. It is not bounded in size: a run that is denied without end
   fills it, as it would fill a `--trace-denials` file.
+- **Four denials are never reported, and so never recorded**
+  ([#221](https://github.com/firefly-engineering/playpen/issues/221)): the write of
+  `/dev/dtracehelper`, the read of the logging runtime's filter, and the lookups of
+  `com.apple.diagnosticd` and `com.apple.logd`. Every process makes them as it starts, and a
+  stream costs by the event, so a run that starts many processes paid for them several times over.
+  They stay denied, with Seatbelt's `no-report`. The recording is complete for everything else,
+  and says nothing of these four ([spec §14.5](../spec.md#145---trace-denials)).

@@ -1788,6 +1788,13 @@ naming *which* precondition failed. That refusal is scoped to the flag, not to t
   that never comes, a stream that does not last the run, or its notice that it dropped messages,
   marks the trace **unverified**. The stream ends with its last run, however that run ends, and a
   `^C` at the terminal does not end it.
+  Four denials are **never reported**, so the trace and the recording never show them: the write of
+  `/dev/dtracehelper`, the read of `/Library/Preferences/Logging/com.apple.diagnosticd.filter.plist`,
+  and the lookups of the Mach services `com.apple.diagnosticd` and `com.apple.logd`. The system's
+  own runtime asks for them in every process as it starts, so they say nothing about the policy,
+  and they were most of what a run that starts many processes put in the log
+  ([#221](https://github.com/firefly-engineering/playpen/issues/221)). Each is still **denied**;
+  only its report is withheld. Where the policy grants one, it is granted and nothing is withheld.
 - **Linux**: the trace comes from Landlock audit records in the system journal. Its
   preconditions, in order:
 

@@ -162,6 +162,7 @@ fn compile(caps: &CapabilitySet) -> Result<nono::CapabilitySet, Refusal> {
         add_path(&mut set, grant)?;
     }
     add_mach_services(&mut set, &caps.mach_services)?;
+    add_unreported(&mut set, &caps.paths)?;
     add_ptys(&mut set)?;
     add_exclusions(&mut set, &caps.exclusions)?;
     Ok(set)
@@ -389,6 +390,57 @@ fn add_literal_dir(_: &mut nono::CapabilitySet, path: &Path, _: AccessMode) -> R
     ))
 }
 
+/// What the system's own runtime asks for in every process as it starts, whatever the process goes
+/// on to do: dyld registers with DTrace, and the logging runtime reads its filter and looks up its
+/// two daemons. Each is still denied, but with no report: a denial here says nothing about the
+/// policy, and at three to five a process they were most of what the unified log carried for a run
+/// ([#221](https://github.com/firefly-engineering/playpen/issues/221)). So the trace never shows
+/// them ([spec §14.5]).
+///
+/// [spec §14.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#145---trace-denials
+#[cfg(target_os = "macos")]
+const UNREPORTED_FILES: &[(&str, Access, &str)] = &[
+    ("file-write-data", Access::ReadWrite, "/dev/dtracehelper"),
+    (
+        "file-read-data",
+        Access::Read,
+        "/Library/Preferences/Logging/com.apple.diagnosticd.filter.plist",
+    ),
+];
+/// The Mach services of [`UNREPORTED_FILES`]' kind.
+#[cfg(target_os = "macos")]
+const UNREPORTED_SERVICES: &[&str] = &["com.apple.diagnosticd", "com.apple.logd"];
+
+/// Deny each of [`UNREPORTED_FILES`] with no report, unless a grant gives the operation: nono
+/// emits platform rules after its allows, so a deny here would take away what the policy gave.
+/// The floor's read of `/dev` gives no write, so it leaves the DTrace helper denied.
+#[cfg(target_os = "macos")]
+fn add_unreported(set: &mut nono::CapabilitySet, grants: &[PathGrant]) -> Result<(), Refusal> {
+    for &(operation, needs, file) in UNREPORTED_FILES {
+        let granted = grants.iter().any(|grant| {
+            (needs == Access::Read || grant.access == Access::ReadWrite)
+                && match grant.scope {
+                    Scope::Subtree => Path::new(file).starts_with(&grant.path),
+                    Scope::Literal => Path::new(file) == grant.path,
+                }
+        });
+        if granted {
+            continue;
+        }
+        set.add_platform_rule(format!(
+            "(deny {operation} (literal \"{file}\") (with no-report))"
+        ))
+        .map_err(translate)?;
+    }
+    Ok(())
+}
+
+/// Seatbelt's report is what is withheld; Linux has none of it.
+#[cfg(target_os = "linux")]
+fn add_unreported(_: &mut nono::CapabilitySet, _: &[PathGrant]) -> Result<(), Refusal> {
+    Ok(())
+}
+
 /// Deny every Mach service, by global and by per-user lookup, then allow the enumerated ones.
 /// nono emits platform rules last, and Seatbelt's last matching rule wins, so this replaces nono's
 /// blanket `mach-lookup` and `mach-per-user-lookup` allowances.
@@ -398,6 +450,13 @@ fn add_mach_services(set: &mut nono::CapabilitySet, services: &[String]) -> Resu
         .map_err(translate)?;
     set.add_platform_rule("(deny mach-per-user-lookup)")
         .map_err(translate)?;
+    // Before the allows, so a service the policy grants is still granted.
+    for service in UNREPORTED_SERVICES {
+        set.add_platform_rule(format!(
+            "(deny mach-lookup (global-name \"{service}\") (with no-report))"
+        ))
+        .map_err(translate)?;
+    }
     for service in services {
         if !service
             .chars()
@@ -535,6 +594,55 @@ mod tests {
             }],
             mach_services: vec![],
         }
+    }
+
+    /// Still denied, and never logged; a grant or an allowed service that reaches one keeps it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn what_every_process_asks_at_start_is_denied_without_a_report() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let mut caps = excluding(dir.path(), vec![]);
+        let set = compile(&caps).expect("compiles");
+        let quiet = |set: &nono::CapabilitySet| -> Vec<String> {
+            let rules = set.platform_rules().iter();
+            rules
+                .filter(|rule| rule.contains("no-report"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            quiet(&set),
+            [
+                "(deny mach-lookup (global-name \"com.apple.diagnosticd\") (with no-report))",
+                "(deny mach-lookup (global-name \"com.apple.logd\") (with no-report))",
+                "(deny file-write-data (literal \"/dev/dtracehelper\") (with no-report))",
+                "(deny file-read-data (literal \"/Library/Preferences/Logging/com.apple.diagnosticd.filter.plist\") (with no-report))",
+            ]
+        );
+
+        caps.exclusions.clear();
+        caps.paths[0].path = "/dev".into();
+        caps.paths[0].access = Access::Read;
+        let read_only = compile(&caps).expect("compiles");
+        assert!(
+            quiet(&read_only).iter().any(|rule| rule.contains("/dev/")),
+            "a read of /dev, which the floor has, gives no write"
+        );
+        caps.paths[0].access = Access::ReadWrite;
+        caps.mach_services = vec!["com.apple.logd".into()];
+        let set = compile(&caps).expect("compiles");
+        assert!(
+            !quiet(&set).iter().any(|rule| rule.contains("/dev/")),
+            "a grant on /dev lost its file: {:?}",
+            quiet(&set)
+        );
+        let at = |rule: &str| set.platform_rules().iter().position(|r| r == rule);
+        let allowed = at("(allow mach-lookup (global-name \"com.apple.logd\"))");
+        let denied = at("(deny mach-lookup (global-name \"com.apple.logd\") (with no-report))");
+        assert!(
+            allowed > denied && denied.is_some(),
+            "the allow comes last, so it wins"
+        );
     }
 
     /// Seatbelt's last matching rule wins, and nono emits platform rules after its allows, so a
