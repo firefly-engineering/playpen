@@ -4,7 +4,7 @@ build:
 
 # Run the whole test suite, enforcement rows included, as CI does.
 test:
-    cargo test --locked
+    cargo test --locked --no-fail-fast
 
 # Regenerate the committed JSON Schemas from their serde types.
 schema:

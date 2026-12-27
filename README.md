@@ -85,7 +85,7 @@ The toolchain is pinned in `rust-toolchain.toml`; `nix develop` provides it.
 
 ```sh
 just build    # cargo build --all-targets --locked
-just test     # cargo test --locked, the enforcement suite included
+just test     # cargo test --locked --no-fail-fast, the enforcement suite included
 just schema   # regenerate schema/ from the serde types
 ```
 
