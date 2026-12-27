@@ -3167,13 +3167,31 @@ mod tests {
         assert_eq!(leaf.chain.len(), 2, "the leaf is served with its CA");
     }
 
-    /// An OpenSSL to verify with. LibreSSL answers to the same name and takes `-x509_strict`, but
-    /// accepts what OpenSSL refuses, so the version line decides. Homebrew's is keg-only, hence the
-    /// two paths.
+    /// The first major version of OpenSSL whose `-x509_strict` refuses a certificate with no
+    /// Authority Key Identifier.
+    const STRICT_OPENSSL: u32 = 3;
+
+    /// Whether the program that printed this `version` line is strict enough to verify with.
+    /// LibreSSL answers to the same name and takes `-x509_strict`, but accepts what OpenSSL
+    /// refuses, and so does an OpenSSL older than [`STRICT_OPENSSL`].
+    fn is_strict_openssl(version: &str) -> bool {
+        version
+            .strip_prefix("OpenSSL ")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= STRICT_OPENSSL)
+    }
+
+    /// An OpenSSL to verify with, by its version line. Homebrew's may be keg-only, or shadowed on
+    /// `PATH` by an older one, hence the paths: the unversioned link, then the versioned kegs.
     fn openssl() -> &'static str {
         [
             "openssl",
+            "/opt/homebrew/opt/openssl/bin/openssl",
+            "/opt/homebrew/opt/openssl@4/bin/openssl",
             "/opt/homebrew/opt/openssl@3/bin/openssl",
+            "/usr/local/opt/openssl/bin/openssl",
+            "/usr/local/opt/openssl@4/bin/openssl",
             "/usr/local/opt/openssl@3/bin/openssl",
         ]
         .into_iter()
@@ -3181,9 +3199,35 @@ mod tests {
             std::process::Command::new(at)
                 .arg("version")
                 .output()
-                .is_ok_and(|out| out.stdout.starts_with(b"OpenSSL "))
+                .is_ok_and(|out| is_strict_openssl(&String::from_utf8_lossy(&out.stdout)))
         })
-        .expect("this test needs OpenSSL, and LibreSSL will not do")
+        .unwrap_or_else(|| {
+            panic!(
+                "this test needs OpenSSL {STRICT_OPENSSL} or later, on PATH or from Homebrew; \
+                 LibreSSL and older OpenSSLs will not do"
+            )
+        })
+    }
+
+    #[test]
+    fn only_a_strict_openssl_is_verified_with() {
+        for strict in [
+            "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)\n",
+            "OpenSSL 4.1.1 1 Dec 2026\n",
+            "OpenSSL 10.0.0 1 Jan 2040\n",
+        ] {
+            assert!(is_strict_openssl(strict), "{strict}");
+        }
+        for lax in [
+            "OpenSSL 1.1.1w  11 Sep 2023\n",
+            "OpenSSL 0.9.8zh 3 Dec 2015\n",
+            "LibreSSL 3.3.6\n",
+            "LibreSSL 4.0.0\n",
+            "OpenSSL \n",
+            "",
+        ] {
+            assert!(!is_strict_openssl(lax), "{lax}");
+        }
     }
 
     /// A client may verify strictly, as Python does by default since 3.13, and then RFC 5280's
