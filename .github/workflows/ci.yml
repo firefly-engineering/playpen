@@ -76,6 +76,12 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --all-targets --locked
+      # A test holds the broker's certificates to a strict verifier, OpenSSL 3 or later. The image
+      # puts 1.1 on PATH and documents no other, so a newer one is installed where it is missing.
+      - name: Install a strict OpenSSL
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: brew list --versions openssl@4 || brew install openssl@4
       # Bounded on its own, below the job's budget: the proxy tests block on socket reads with no
       # deadline of their own, so this is the step that hangs when one of them wedges.
       - name: Test
