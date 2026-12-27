@@ -213,7 +213,7 @@ impl Shape {
                 ))
             };
             match event {
-                Event::DocumentStart(..) => {
+                Event::DocumentStart { .. } => {
                     documents += 1;
                     if documents > 1 {
                         return refuse(
@@ -222,7 +222,9 @@ impl Shape {
                         );
                     }
                 }
-                Event::Alias(anchor) => {
+                Event::Alias {
+                    anchor_id: anchor, ..
+                } => {
                     let context = context(&stack);
                     if context.merging {
                         shape.merges.push(Merge {
@@ -233,7 +235,13 @@ impl Shape {
                     }
                     complete(&mut stack, Key::Other);
                 }
-                Event::Scalar(value, style, anchor, tag) => {
+                Event::Scalar {
+                    value,
+                    style,
+                    anchor_id: anchor,
+                    tag,
+                    ..
+                } => {
                     if let Some(tag) = foreign(tag.as_deref()) {
                         return refuse(Code::PolicyTag, &tag_refusal(tag));
                     }
@@ -245,20 +253,28 @@ impl Shape {
                         shape.anchor(anchor, start, Pos::of(&span.end), context.in_definitions);
                     }
                     let key = match (context.is_key, style, tag, value.as_ref()) {
-                        (true, ScalarStyle::Plain, None, "<<") => Key::Merge,
+                        (true, ScalarStyle::Plain { .. }, None, "<<") => Key::Merge,
                         (true, _, _, "definitions") => Key::Definitions,
                         _ => Key::Other,
                     };
                     complete(&mut stack, key);
                 }
-                Event::SequenceStart(_, anchor, ref tag)
-                | Event::MappingStart(_, anchor, ref tag) => {
+                Event::SequenceStart {
+                    anchor_id: anchor,
+                    ref tag,
+                    ..
+                }
+                | Event::MappingStart {
+                    anchor_id: anchor,
+                    ref tag,
+                    ..
+                } => {
                     if let Some(tag) = foreign(tag.as_deref()) {
                         return refuse(Code::PolicyTag, &tag_refusal(tag));
                     }
                     let context = context(&stack);
                     let kind = match event {
-                        Event::SequenceStart(..) => FrameKind::Seq {
+                        Event::SequenceStart { .. } => FrameKind::Seq {
                             merging: context.merging,
                         },
                         _ => FrameKind::Map {
@@ -274,7 +290,7 @@ impl Shape {
                         kind,
                     });
                 }
-                Event::SequenceEnd | Event::MappingEnd => {
+                Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                     if let Some(frame) = stack.pop()
                         && frame.anchor != 0
                     {
@@ -338,12 +354,9 @@ impl Shape {
 
     /// The refusal for `err`, raised deserialising the document read from `origin`.
     fn refusal(&self, err: &Error, origin: &Path) -> Refusal {
-        let err = err.without_snippet();
-        let (code, message) = match err {
-            // serde-saphyr flattens an error raised through an alias into its message.
-            Error::AliasError { msg, .. } => (alias_code(msg), msg.clone()),
-            err => (code(err), bare(err)),
-        };
+        let inner = err.original_error();
+        let code = code(inner);
+        let message = bare(inner);
         let locations = err.locations();
         let defined = locations.and_then(|l| Pos::of_location(&l.defined_location));
         let used = match locations.and_then(|l| Pos::of_location(&l.reference_location)) {
@@ -433,45 +446,33 @@ fn tag_refusal(tag: &Tag) -> String {
     )
 }
 
-/// The code of an error serde-saphyr raised directly.
+/// The code of an already-unwrapped serde-saphyr error.
 fn code(err: &Error) -> Code {
     match err {
         Error::SerdeUnknownField { .. } => Code::PolicyUnknownField,
         Error::SerdeInvalidType { .. }
         | Error::SerdeInvalidValue { .. }
+        | Error::SerdeInvalidLength { .. }
         | Error::SerdeUnknownVariant { .. }
         | Error::SerdeMissingField { .. }
+        | Error::SerdeVariantId { .. }
         | Error::Message { .. }
         | Error::Unexpected { .. }
         | Error::InvalidScalar { .. }
         | Error::InvalidBooleanStrict { .. }
         | Error::InvalidCharNull { .. }
+        | Error::InvalidCharNotSingleScalar { .. }
         | Error::NullIntoString { .. }
         | Error::NonFiniteFloat { .. }
+        | Error::FloatUnderflow { .. }
+        | Error::UnexpectedValueForUnit { .. }
+        | Error::ExpectedEmptyMappingForUnitStruct { .. }
         | Error::TaggedEnumMismatch { .. }
+        | Error::TaggedStructFieldName { .. }
         | Error::ExternallyTaggedEnumExpectedScalarOrMapping { .. }
         | Error::ExpectedStringKeyForExternallyTaggedEnum { .. }
         | Error::UnexpectedValueForUnitEnumVariant { .. } => Code::PolicyType,
         _ => Code::PolicySyntax,
-    }
-}
-
-/// The code of an error raised through an alias, which serde-saphyr hands back as its rendered
-/// message alone.
-///
-/// The kind is read back from the message's opening words, which is the one place playpen leans
-/// on serde-saphyr's wording: the dependency is pinned to an exact version for it, and the tests
-/// raise each kind through an alias, so a release that rewords them fails here rather than
-/// misfiling a refusal. Only two kinds can arise in replayed events — the pass above has already
-/// refused every syntax error, tag and NUL — so anything that is not an unknown field is a type
-/// refusal. The reading goes when serde-saphyr keeps the inner error ([#125]).
-///
-/// [#125]: https://github.com/firefly-engineering/playpen/issues/125
-fn alias_code(message: &str) -> Code {
-    if message.starts_with("unknown field") {
-        Code::PolicyUnknownField
-    } else {
-        Code::PolicyType
     }
 }
 
