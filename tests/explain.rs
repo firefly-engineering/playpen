@@ -25,6 +25,35 @@ fn explain(fx: &Fixture, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("utf-8")
 }
 
+/// `explain --run <id>`, in its `--json` form when `json`: it succeeded and opened no record of its
+/// own. On macOS it is answered in-process over [`keeping_log`]: whether the host's log keeps a
+/// denial is not what these callers ask, and the binary would fault where it does not
+/// ([#180](https://github.com/firefly-engineering/playpen/issues/180)).
+#[cfg(target_os = "macos")]
+fn explain_run(fx: &Fixture, id: &str, json: bool) -> String {
+    use playpen::explain::{Args, explain_with};
+
+    let before = fx.run_ids();
+    let mut out = Vec::new();
+    explain_with(
+        &Args::for_run(id, json),
+        &host_for(fx),
+        &mut out,
+        &mut keeping_log(),
+    )
+    .expect("explain --run");
+    assert_eq!(fx.run_ids(), before, "explain launches nothing");
+    String::from_utf8(out).expect("utf-8")
+}
+
+/// `explain --run <id>`, in its `--json` form when `json`. Linux probes no log, so this is the
+/// binary itself.
+#[cfg(not(target_os = "macos"))]
+fn explain_run(fx: &Fixture, id: &str, json: bool) -> String {
+    let form: &[&str] = if json { &["--json"] } else { &[] };
+    explain(fx, &[&["--run", id], form].concat())
+}
+
 /// Exactly one stderr line `playpen: <code>: …`, with no run id, since `explain` has no run of
 /// its own; exit 125, and nothing on stdout.
 fn assert_explain_refused(output: &Output, code: &str) {
@@ -52,8 +81,7 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
     let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let id = fx.run_ids().pop().expect("a record");
 
-    let mut json: Value =
-        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
+    let mut json: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
     let denials = json
         .as_object_mut()
         .and_then(|fields| fields.remove("denials"))
@@ -64,7 +92,7 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
         "the JSON form is the stored record, beside the command"
     );
 
-    let human = explain(&fx, &["--run", &id]);
+    let human = explain_run(&fx, &id, false);
     let field = |name: &str| {
         human
             .lines()
@@ -162,11 +190,10 @@ fn explain_run_states_the_environment_the_child_was_given() {
 
     // Both forms, as §14.2 asks ([spec §14.2]): the JSON replay is the stored record, so the
     // environment reaches it by the same route every other field does.
-    let replayed: Value =
-        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
+    let replayed: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
     assert_eq!(replayed["env"], stored["env"]);
 
-    let human = explain(&fx, &["--run", &id]);
+    let human = explain_run(&fx, &id, false);
     assert!(
         human.lines().any(|line| line.contains("CARGO_HOME=/cargo")
             && line.contains("(from profile:p.env.set.CARGO_HOME)")),
@@ -792,6 +819,27 @@ fn empty_log_show(marker: &str) -> String {
     )
 }
 
+/// Synthetic `log show --style ndjson` output holding the denial provoked on `marker`.
+#[cfg(target_os = "macos")]
+fn kept_log_show(marker: &str) -> String {
+    let entry = serde_json::json!({
+        "timestamp": "2026-12-20 22:00:00.000000+0000",
+        "eventMessage": format!("Sandbox: cat(42) deny(1) file-read-data {marker}"),
+    });
+    format!("{entry}\n{{\"count\":1,\"finished\":1}}\n")
+}
+
+/// A log that keeps every denial: it starts neither `sandbox-exec` nor `/usr/bin/log`.
+#[cfg(target_os = "macos")]
+fn keeping_log() -> playpen::explain::LogChannel<'static> {
+    playpen::explain::LogChannel {
+        provoke: Box::new(|_| Ok(())),
+        show: Box::new(|marker| Ok(kept_log_show(marker))),
+        deadline: std::time::Duration::from_secs(1),
+        poll_every: std::time::Duration::from_millis(5),
+    }
+}
+
 /// On macOS, `explain --run` establishes that this host's unified log keeps Sandbox denials before
 /// presenting a `log show` query ([#167]). With the log channel injected (no real `log`), when the
 /// provoked marker appears — even after a poll that only returned the banner — both the human and
@@ -801,8 +849,6 @@ fn empty_log_show(marker: &str) -> String {
 #[test]
 #[cfg(target_os = "macos")]
 fn explain_run_presents_the_query_when_the_log_keeps_the_marker() {
-    use std::time::Duration;
-
     use playpen::explain::{Args, LogChannel, explain_with};
 
     let fx = Fixture::new();
@@ -833,15 +879,10 @@ fn explain_run_presents_the_query_when_the_log_keeps_the_marker() {
                     if polls == 1 {
                         Ok(empty_log_show(marker))
                     } else {
-                        let entry = serde_json::json!({
-                            "timestamp": "2026-12-20 22:00:00.000000+0000",
-                            "eventMessage": format!("Sandbox: cat(42) deny(1) file-read-data {marker}"),
-                        });
-                        Ok(format!("{entry}\n{{\"count\":1,\"finished\":1}}\n"))
+                        Ok(kept_log_show(marker))
                     }
                 }),
-                deadline: Duration::from_secs(1),
-                poll_every: Duration::from_millis(5),
+                ..keeping_log()
             };
             explain_with(&Args::for_run(&id, json), &host, &mut out, &mut channel)
                 .expect("marker was found, so explain succeeds");

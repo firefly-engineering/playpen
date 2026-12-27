@@ -1489,7 +1489,9 @@ fn pull_denials() -> Result<(Seen, Seen), String> {
     let replay = fixture
         .playpen(&["explain", "--run", &run, "--json"])
         .output()
-        .map_err(|e| format!("run playpen explain: {e}"))?;
+        .map_err(|e| format!("run playpen explain: {e}"))
+        // A fault writes no JSON: the row names it (`bug.log.unpersisted`), not a parse error.
+        .and_then(|replay| succeeded(replay, "playpen explain --run"))?;
     let replay: Value =
         serde_json::from_slice(&replay.stdout).map_err(|e| format!("explain --json: {e}"))?;
     let (Some(command), Some(child)) = (replay["denials"].as_str(), replay["pid"].as_i64()) else {
