@@ -186,8 +186,8 @@ impl Mark {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|err| format!("the mark could not be provoked: {err}"))?;
-        // Its status is nothing to go by: the mark coming through is. Nor is a failed wait, which
-        // is what a caller that ignores `SIGCHLD` leaves every wait to be.
+        // Its status is nothing to go by: the mark coming through is. It is waited for only so as
+        // not to leave a zombie, which [`reapable`] makes safe.
         let _ = provoking.wait();
         Ok(())
     }
@@ -229,7 +229,19 @@ fn sort(line: &str, tag: &str, sinks: &mut Sinks) -> Option<Mark> {
 /// cannot be created. For the flag's operand that is the invocation's problem, and no
 /// `refusal.trace.*` code would be true of it; for the recording it is playpen's own state.
 pub fn open(trace: Option<&Path>, state: &Path, run: &RunId) -> Result<Option<Tracing>, Refusal> {
+    reapable();
     open_with(Programs::host(), trace, state, run).map(Some)
+}
+
+/// Put `SIGCHLD` at its default action. Under an ignored one the kernel reaps every child itself,
+/// and macOS wakes a wait for one of them only once the last has exited. The stream is a child that
+/// lasts the run, so the first wait beside it, a mark's or a minter's, would never return. A caller
+/// can hand playpen that disposition, and the floor self-test restores it. It is not restored
+/// here: the supervisor puts its own handler in its place before the fork, and the agent starts
+/// with the default either way.
+fn reapable() {
+    // SAFETY: a valid signal and a valid disposition; this cannot fail for `SIGCHLD`.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
 }
 
 /// [`open`], with the programs handed in.
