@@ -393,8 +393,9 @@ There is one ephemeral writable directory per run, exposed as `TMPDIR`, and as `
 not to any workspace, so it is not a provisioned area. It holds the **manifest**, the proxy
 CA's certificate, and the **trust bundle** that certificate is written into beside the host's own
 roots — derived from the host's store rather than authored, and reclaimed with the scratch like the
-certificate. The host's own temp, including macOS's `/var/folders/…` reached through `confstr`, is
-unreachable.
+certificate. On macOS the directory holding every run's scratch has a name ending in `.noindex`,
+so that Spotlight does not index what a run builds there. The host's own temp, including macOS's
+`/var/folders/…` reached through `confstr`, is unreachable.
 
 ---
 

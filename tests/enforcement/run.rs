@@ -1988,7 +1988,8 @@ fn decline(invocation: Invocation) -> Declined {
         Invocation::ScratchBlocked => {
             let state = fixture.state_home().join("playpen");
             fs::create_dir_all(&state).expect("state directory");
-            fs::write(state.join("scratch"), "").expect("a file where the scratch goes");
+            fs::write(playpen::provision::scratch_parent(&state), "")
+                .expect("a file where the scratch goes");
             fixture.run(&[canary().to_str().expect("utf-8 path")])
         }
         Invocation::NoProcesses => {

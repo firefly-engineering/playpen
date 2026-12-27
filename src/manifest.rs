@@ -390,9 +390,10 @@ mod tests {
                 .contains(&"ENOENT".to_owned()),
             "a denial never reads as absence"
         );
+        let run = manifest.run_scratch.file_name().and_then(|n| n.to_str());
         assert_eq!(
             manifest.run_scratch,
-            Path::new("/state/scratch").join(manifest.run_scratch.file_name().expect("a run"))
+            crate::provision::scratch_of(Path::new("/state"), run.expect("a run"))
         );
     }
 

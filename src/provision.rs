@@ -44,7 +44,16 @@ pub const FROM_SCRATCH: &str = "run-scratch";
 pub const UNLAUNCHED: &str = "<run>";
 
 /// The directory under the state directory holding one scratch per run.
-const SCRATCH: &str = "scratch";
+///
+/// On macOS its name ends in `.noindex`, which Spotlight skips: a run's build output lands here by
+/// the thousand files ([#221](https://github.com/firefly-engineering/playpen/issues/221)).
+#[cfg(target_os = "macos")]
+const SCRATCH: &str = "scratch.noindex";
+#[cfg(not(target_os = "macos"))]
+const SCRATCH: &str = UNMARKED_SCRATCH;
+/// What [`SCRATCH`] is without that ending, and was on macOS too: a run launched under this name
+/// may still have its scratch there, for [`discard`] to find.
+const UNMARKED_SCRATCH: &str = "scratch";
 /// The directory under the state directory holding the areas.
 const AREAS: &str = "areas";
 /// Under [`AREAS`]: ephemeral areas, one directory per run.
@@ -591,15 +600,21 @@ impl Drop for Provisioned {
 pub fn discard(state: &Path, run: &RunId) {
     for path in [
         scratch_of(state, run.as_str()),
+        state.join(UNMARKED_SCRATCH).join(run.as_str()),
         ephemeral_of(state, run.as_str()),
     ] {
         let _ = std::fs::remove_dir_all(path);
     }
 }
 
+/// The directory holding one scratch per run under `state`.
+pub fn scratch_parent(state: &Path) -> PathBuf {
+    state.join(SCRATCH)
+}
+
 /// The run scratch of run `run` under `state`.
 pub(crate) fn scratch_of(state: &Path, run: &str) -> PathBuf {
-    state.join(SCRATCH).join(run)
+    scratch_parent(state).join(run)
 }
 
 /// The directory holding every ephemeral area of run `run` under `state`.
@@ -768,7 +783,33 @@ mod tests {
             &policy.profiles["p"],
             None,
         );
-        assert_eq!(layout.scratch(), Path::new("/state/scratch/<run>"));
+        assert_eq!(
+            layout.scratch(),
+            Path::new("/state").join(SCRATCH).join("<run>")
+        );
+    }
+
+    /// Spotlight skips a directory by the ending of its name alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_scratch_is_not_indexed() {
+        let scratch = layout(Path::new("/state")).scratch();
+        let parent = scratch.parent().and_then(Path::to_str).expect("a parent");
+        assert!(parent.ends_with(".noindex"), "{parent}");
+    }
+
+    /// A run launched before the scratch was renamed left it under the old name.
+    #[test]
+    fn a_scratch_under_the_old_name_is_discarded_with_its_run() {
+        let state = tempfile::TempDir::new().expect("state");
+        let [run, other] = [(); 2].map(|()| RunId::allocate().expect("id"));
+        let old = |run: &RunId| state.path().join("scratch").join(run.as_str());
+        for run in [&run, &other] {
+            std::fs::create_dir_all(old(run).join("left-behind")).expect("left behind");
+        }
+        discard(state.path(), &run);
+        assert!(!old(&run).exists(), "it outlived its record");
+        assert!(old(&other).exists(), "another run's went with it");
     }
 
     #[test]
