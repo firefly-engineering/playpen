@@ -74,6 +74,10 @@ diagnosed from the kernel log afterwards. The status itself propagates untouched
   pid already filled in. The run id appears on the refusal line and via `playpen explain
   --list`. This costs nothing at runtime, which is the point.
 
+  _Amended by [ADR 0035](0035-macos-records-each-runs-denials-live.md): **on macOS it prints the denials,
+  not a command.** The persisted log does not reliably hold them, so every macOS run records its
+  own live, and that does cost something at runtime._
+
 - **`--trace-denials` writes to a file, never to stderr, and refuses rather than no-ops.**
   stderr belongs to the agent under the transparency contract. Where a platform cannot provide
   the trace, the flag is refused at parse time — scoped to the flag, not the run — because an
@@ -100,6 +104,10 @@ diagnosed from the kernel log afterwards. The status itself propagates untouched
   forbids. The self-test is never cached, for the reason the floor self-test below is not. The
   asymmetry against macOS is therefore **partly permanent**: nono's missing flag is fixable
   upstream, but macOS's channel is certifiable *a priori* and Linux's only *a posteriori*.
+
+  _Amended by [ADR 0035](0035-macos-records-each-runs-denials-live.md): **neither is certifiable
+  *a priori*.** macOS's log does not reliably keep a denial, so its channel is observed, once at
+  each end of every run._
 
   _Measured by [#34](https://github.com/firefly-engineering/playpen/issues/34)
   ([report](https://github.com/firefly-engineering/playpen/blob/main/research/denial-selftest-latency.md)),

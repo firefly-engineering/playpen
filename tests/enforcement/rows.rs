@@ -12,8 +12,7 @@ use crate::row::{
 };
 
 /// Linux only, under the denial-visibility asymmetry: macOS yields a trace with zero
-/// preconditions, where Linux has three and a channel self-test. Partly permanent — macOS's
-/// channel is certifiable *a priori* and Linux's only *a posteriori* ([spec §15.4] item 4).
+/// preconditions, where Linux has three and a channel self-test ([spec §15.4] item 4).
 ///
 /// [spec §15.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#154-named-asymmetries
 const TRACING: Platform = Platform {
@@ -626,8 +625,8 @@ pub const ROWS: &[Row] = &[
         expected: Expected::TraceBracketed,
         from: TRACE_FROM,
     },
-    // A denial by any process in the run's tree is found by the command `explain --run` prints,
-    // not only the confined child's own.
+    // A denial by any process in the run's tree is in the run's recording, not only the confined
+    // child's own.
     Row {
         id: "P-denial-tree",
         class: Class::Positive,
@@ -638,7 +637,13 @@ pub const ROWS: &[Row] = &[
         fixture: Fixture::DescendantDenied,
         action: Action::PullDenials,
         expected: Expected::Succeeds,
-        from: &[Decision::Adr(7), Decision::Adr(16), Decision::Issue(124)],
+        from: &[
+            Decision::Adr(7),
+            Decision::Adr(16),
+            Decision::Adr(35),
+            Decision::Issue(124),
+            Decision::Issue(162),
+        ],
     },
     Row {
         id: "N-fd",

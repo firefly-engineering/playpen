@@ -11,6 +11,11 @@
 //! consumer has nothing to handle. The code exists so that a caller meeting a crash can branch on
 //! *why*, as [spec §14.3]'s rule requires — consumers branch on the code and never on the prose.
 //!
+//! One fault is not playpen's own defect: `bug.recording.unverified`, by which `explain` says that
+//! what a run was denied cannot be told ([ADR 0035]). The host, or a playpen that was killed, can
+//! bring it about.
+//!
+//! [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
 //! [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
 //! [spec §11.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#116-process-transparency
 //! [spec §14.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#143-the-refusal-line

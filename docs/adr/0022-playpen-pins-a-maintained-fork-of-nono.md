@@ -87,4 +87,5 @@ inside the backend, and it is the clean semantic fix if it is ever upstreamed.
   descendants', which for an agent are most of them. A message on the default deny is logged with
   every denial in the tree; the fifth change makes it an opt-in on nono's capability set, and
   playpen sets it to the run's tag. The need was measured — a forked process's denial missing from
-  the printed command — and `P-denial-tree` asserts it._
+  the printed command — and `P-denial-tree` asserts it. [ADR 0035](0035-macos-records-each-runs-denials-live.md)
+  replaced the command with a live recording, which filters on the same tag._

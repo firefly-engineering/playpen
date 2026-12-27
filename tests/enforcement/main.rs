@@ -236,42 +236,42 @@ fn a_negative_passes_only_on_a_denial_errno() {
     }
 }
 
-/// A command `P-denial-tree` runs that fails has said nothing about the log: read as empty output,
-/// a `log show` that cannot run would be polled to its deadline and reported as a denial the log
-/// never showed ([#142](https://github.com/firefly-engineering/playpen/issues/142)).
+/// A command `P-denial-tree` runs that fails has said nothing about the denials: its error is what
+/// is reported, never the output it happened to print
+/// ([#142](https://github.com/firefly-engineering/playpen/issues/142)).
 fn a_command_that_fails_is_an_error_not_empty_output() {
-    // Spelled so the command's own text holds neither the stderr word nor the status the error
-    // must carry, nor anything of stdout.
-    let failed = run::shell(
-        "echo p''artial; echo w''hy >&2; exit 7",
-        run::SHELL_DEADLINE,
-    )
-    .expect("not wedged")
-    .expect_err("exit 7 is an error");
+    let ran = |script: &str| {
+        let mut shell = std::process::Command::new(common::os_bin("sh"));
+        shell.args(["-c", script]);
+        let output = run::within(shell, "the shell", std::time::Duration::from_secs(30));
+        run::succeeded(output.expect("not wedged"), "the shell")
+    };
+    let failed = ran("echo partial; echo why >&2; exit 7").expect_err("exit 7 is an error");
     assert!(failed.contains("why"), "{failed}");
     assert!(failed.contains("exit status: 7"), "{failed}");
     assert!(!failed.contains("partial"), "{failed}");
-    assert_eq!(
-        run::shell("echo said", run::SHELL_DEADLINE),
-        Ok(Ok("said\n".to_owned()))
-    );
+    assert_eq!(ran("echo said").expect("succeeds").stdout, b"said\n");
 }
 
-/// A wedged `log show` must end the row as a setup failure naming it, not hang the suite until
-/// CI's own timeout ([#147](https://github.com/firefly-engineering/playpen/issues/147)). Its whole
-/// tree goes with it: a grandchild left running would outlive the row.
+/// A wedged command must end the row as a setup failure naming it, not hang the suite until CI's
+/// own timeout ([#147](https://github.com/firefly-engineering/playpen/issues/147)). Its whole tree
+/// goes with it: a grandchild left running would outlive the row.
 fn a_command_past_its_deadline_is_killed_and_named() {
     let dir = TempDir::new().expect("dir");
     let survived = dir.path().join("survived");
-    let command = format!("(sleep 1; touch '{}') & wait", survived.display());
+    let mut command = std::process::Command::new(common::os_bin("sh"));
+    command.args([
+        "-c",
+        &format!("(sleep 1; touch '{}') & wait", survived.display()),
+    ]);
     let started = std::time::Instant::now();
-    let wedged =
-        run::shell(&command, std::time::Duration::from_millis(100)).expect_err("past its deadline");
+    let wedged = run::within(command, "the shell", std::time::Duration::from_millis(100))
+        .expect_err("past its deadline");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(1),
         "{wedged}"
     );
-    assert!(wedged.contains(&command), "{wedged}");
+    assert!(wedged.contains("the shell"), "{wedged}");
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(!survived.exists(), "a grandchild outlived the deadline");
 }

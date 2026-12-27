@@ -25,35 +25,6 @@ fn explain(fx: &Fixture, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("utf-8")
 }
 
-/// `explain --run <id>`, in its `--json` form when `json`: it succeeded and opened no record of its
-/// own. On macOS it is answered in-process over [`keeping_log`]: whether the host's log keeps a
-/// denial is not what these callers ask, and the binary would fault where it does not
-/// ([#180](https://github.com/firefly-engineering/playpen/issues/180)).
-#[cfg(target_os = "macos")]
-fn explain_run(fx: &Fixture, id: &str, json: bool) -> String {
-    use playpen::explain::{Args, explain_with};
-
-    let before = fx.run_ids();
-    let mut out = Vec::new();
-    explain_with(
-        &Args::for_run(id, json),
-        &host_for(fx),
-        &mut out,
-        &mut keeping_log(),
-    )
-    .expect("explain --run");
-    assert_eq!(fx.run_ids(), before, "explain launches nothing");
-    String::from_utf8(out).expect("utf-8")
-}
-
-/// `explain --run <id>`, in its `--json` form when `json`. Linux probes no log, so this is the
-/// binary itself.
-#[cfg(not(target_os = "macos"))]
-fn explain_run(fx: &Fixture, id: &str, json: bool) -> String {
-    let form: &[&str] = if json { &["--json"] } else { &[] };
-    explain(fx, &[&["--run", id], form].concat())
-}
-
 /// Exactly one stderr line `playpen: <code>: …`, with no run id, since `explain` has no run of
 /// its own; exit 125, and nothing on stdout.
 fn assert_explain_refused(output: &Output, code: &str) {
@@ -81,18 +52,19 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
     let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let id = fx.run_ids().pop().expect("a record");
 
-    let mut json: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
+    let mut json: Value =
+        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
     let denials = json
         .as_object_mut()
         .and_then(|fields| fields.remove("denials"))
-        .expect("the denials command, or null");
+        .expect("the denials, or null");
     assert_eq!(
         json,
         fx.record(&id),
-        "the JSON form is the stored record, beside the command"
+        "the JSON form is the stored record, beside the denials"
     );
 
-    let human = explain_run(&fx, &id, false);
+    let human = explain(&fx, &["--run", &id]);
     let field = |name: &str| {
         human
             .lines()
@@ -108,20 +80,26 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
     assert_eq!(field("kind"), "claude");
     assert_eq!(field("status"), "3");
     assert_eq!(field("refusal"), "-");
-    // The command is the same in both forms. On macOS it names the run's tag, which the record
-    // holds; on Linux it waits on the trace work, so it is absent.
-    match denials.as_str() {
-        Some(command) => {
-            assert_eq!(field("denials"), command);
-            assert!(command.starts_with("/usr/bin/log show "), "{command}");
-            let tag = json["denial_tag"].as_str().expect("the run's tag");
+    // On macOS the denials themselves, counted in the human form; on Linux the command that pulls
+    // them, which an untraced run has none of.
+    match &denials {
+        Value::Array(denials) => {
+            let count = match denials.len() {
+                0 => "none".to_owned(),
+                some => some.to_string(),
+            };
+            assert_eq!(field("denials"), count);
+            assert_eq!(
+                human.lines().filter(|l| l.starts_with("denied ")).count(),
+                denials.len()
+            );
             // Spelled out rather than taken from the backend: this is the shape §14.2 states.
-            assert_eq!(tag, format!("playpen-run-{id}"));
-            assert!(command.contains(&format!("\"{tag}\"")), "{command}");
+            assert_eq!(json["denial_tag"], format!("playpen-run-{id}"));
+            assert_eq!(json["denial_recording"]["state"], "drained", "{json}");
         }
-        None => assert_eq!(field("denials"), "-"),
+        _ => assert_eq!(field("denials"), "-"),
     }
-    assert_eq!(denials.is_string(), cfg!(target_os = "macos"), "{denials}");
+    assert_eq!(denials.is_array(), cfg!(target_os = "macos"), "{denials}");
     let root = fx.root().canonicalize().expect("root");
     assert!(
         human
@@ -190,10 +168,11 @@ fn explain_run_states_the_environment_the_child_was_given() {
 
     // Both forms, as §14.2 asks ([spec §14.2]): the JSON replay is the stored record, so the
     // environment reaches it by the same route every other field does.
-    let replayed: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
+    let replayed: Value =
+        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
     assert_eq!(replayed["env"], stored["env"]);
 
-    let human = explain_run(&fx, &id, false);
+    let human = explain(&fx, &["--run", &id]);
     assert!(
         human.lines().any(|line| line.contains("CARGO_HOME=/cargo")
             && line.contains("(from profile:p.env.set.CARGO_HOME)")),
@@ -794,228 +773,89 @@ fn explain_states_that_a_profile_with_no_route_runs_no_proxy() {
     );
 }
 
-#[cfg(target_os = "macos")]
-fn host_for(fx: &Fixture) -> playpen::launch::Host {
-    playpen::launch::Host {
-        cwd: Ok(fx.root().to_owned()),
-        state: playpen::record::state_dir(Some(fx.state_home().as_os_str().to_owned()), None),
-        policies: playpen::policy::SearchPath::of(Vec::new()),
-        profile: None,
-        executable: std::env::current_exe(),
-        env: Vec::new(),
-        floor: common::dedicated_floor(),
-    }
-}
-
-/// Synthetic `log show --style ndjson` output carrying only its filter banner (which echoes
-/// `marker`) and an empty summary, so tests prove the banner is never mistaken for a denial.
-#[cfg(target_os = "macos")]
-fn empty_log_show(marker: &str) -> String {
-    format!(
-        "Filtering the log data using \"sender == \\\"Sandbox\\\" AND \
-         composedMessage CONTAINS \\\"{marker}\\\"\"\n\
-         Skipping info and debug messages, pass --info and/or --debug to include.\n\
-         {{\"count\":0,\"finished\":1}}\n"
-    )
-}
-
-/// Synthetic `log show --style ndjson` output holding the denial provoked on `marker`.
-#[cfg(target_os = "macos")]
-fn kept_log_show(marker: &str) -> String {
-    let entry = serde_json::json!({
-        "timestamp": "2026-12-20 22:00:00.000000+0000",
-        "eventMessage": format!("Sandbox: cat(42) deny(1) file-read-data {marker}"),
-    });
-    format!("{entry}\n{{\"count\":1,\"finished\":1}}\n")
-}
-
-/// A log that keeps every denial: it starts neither `sandbox-exec` nor `/usr/bin/log`.
-#[cfg(target_os = "macos")]
-fn keeping_log() -> playpen::explain::LogChannel<'static> {
-    playpen::explain::LogChannel {
-        provoke: Box::new(|_| Ok(())),
-        show: Box::new(|marker| Ok(kept_log_show(marker))),
-        deadline: std::time::Duration::from_secs(1),
-        poll_every: std::time::Duration::from_millis(5),
-    }
-}
-
-/// On macOS, `explain --run` establishes that this host's unified log keeps Sandbox denials before
-/// presenting a `log show` query ([#167]). With the log channel injected (no real `log`), when the
-/// provoked marker appears — even after a poll that only returned the banner — both the human and
-/// JSON forms present the query as usual.
+/// What `explain --run` says of a stored run on macOS, whose denials are in the recording beside its
+/// record ([ADR 0035]): the denials in both forms where the recording drained. Where it cannot be
+/// vouched for, the rest of the record, the denials stated unknown, and then a fault.
 ///
-/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
+/// [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
 #[test]
 #[cfg(target_os = "macos")]
-fn explain_run_presents_the_query_when_the_log_keeps_the_marker() {
-    use playpen::explain::{Args, LogChannel, explain_with};
+fn explain_run_reads_the_recording_and_faults_where_nothing_vouches_for_it() {
+    use std::os::unix::process::ExitStatusExt;
 
     let fx = Fixture::new();
-    let output = fx
-        .run(&[&os_bin("sh"), "-c", "exit 0"])
-        .output()
-        .expect("playpen");
-    assert!(output.status.success(), "{output:?}");
-    let id = fx.run_ids().pop().expect("a record");
-    let host = host_for(&fx);
+    let id = "01M45GQTY3RF111ZQ8WPJ5SKTY";
+    let store = |recording: Value| {
+        let record = serde_json::json!({
+            "format": 1,
+            "run": id,
+            "started_at_unix_ms": 1_791_186_693_000_u64,
+            "kind": "claude",
+            "policy": null,
+            "profile": "p",
+            "capabilities": null,
+            "launched_at_unix_ms": 1_791_186_693_069_u64,
+            "pid": 82276,
+            "ended_at_unix_ms": 1_791_186_693_200_u64,
+            "status": 0,
+            "refusal": null,
+            "denial_recording": recording,
+        });
+        std::fs::create_dir_all(fx.runs()).expect("runs");
+        std::fs::write(fx.runs().join(format!("{id}.json")), record.to_string()).expect("record");
+    };
+    let recording = fx.runs().join(format!("{id}.denials"));
+    let denied = "T Sandbox: cat(7) deny(1) file-read-data /secret";
 
-    for json in [false, true] {
-        let mut provoked: Option<PathBuf> = None;
-        let mut polls = 0usize;
-        let mut out = Vec::new();
-        {
-            let mut channel = LogChannel {
-                provoke: Box::new(|path| {
-                    // The probe must hand `provoke` an existing unique file on disk, since
-                    // Seatbelt reports ENOENT before file-read-data for a missing path.
-                    assert!(path.is_file(), "marker path must exist: {}", path.display());
-                    provoked = Some(path.to_owned());
-                    Ok(())
-                }),
-                show: Box::new(|marker| {
-                    polls += 1;
-                    // First poll: banner + empty summary only. Second poll: real ndjson denial.
-                    if polls == 1 {
-                        Ok(empty_log_show(marker))
-                    } else {
-                        Ok(kept_log_show(marker))
-                    }
-                }),
-                ..keeping_log()
-            };
-            explain_with(&Args::for_run(&id, json), &host, &mut out, &mut channel)
-                .expect("marker was found, so explain succeeds");
-        }
-        let marker = provoked.expect("provoke ran");
-        assert!(
-            !marker.exists(),
-            "the throwaway marker file is removed after the probe: {}",
-            marker.display()
-        );
-        assert_eq!(polls, 2, "banner alone did not pass; second poll succeeded");
-        let rendered = String::from_utf8(out).expect("utf-8");
-        if json {
-            let parsed: Value = serde_json::from_str(&rendered).expect("JSON");
-            let command = parsed["denials"].as_str().expect("denials command");
-            assert!(command.starts_with("/usr/bin/log show "), "{command}");
-        } else {
+    store(serde_json::json!({"state": "drained"}));
+    std::fs::write(&recording, format!("{denied}\n")).expect("recording");
+    let json: Value = serde_json::from_str(&explain(&fx, &["--run", id, "--json"])).expect("JSON");
+    assert_eq!(json["denials"], serde_json::json!([denied]));
+    let human = explain(&fx, &["--run", id]);
+    assert!(human.contains("\ndenials   1\n"), "{human}");
+    assert!(
+        human.contains(&format!("\ndenied    {denied}\n")),
+        "{human}"
+    );
+
+    std::fs::write(&recording, "").expect("recording");
+    let json: Value = serde_json::from_str(&explain(&fx, &["--run", id, "--json"])).expect("JSON");
+    assert_eq!(json["denials"], serde_json::json!([]));
+    let human = explain(&fx, &["--run", id]);
+    assert!(human.contains("\ndenials   none\n"), "{human}");
+
+    for (state, why) in [
+        (
+            serde_json::json!({"state": "unverified", "why": "it never attached"}),
+            "it never attached",
+        ),
+        (serde_json::json!({"state": "attached"}), "drain"),
+        (Value::Null, "recorded no denials"),
+    ] {
+        store(state);
+        for form in [&["--run", id][..], &["--run", id, "--json"]] {
+            let output = fx
+                .playpen(&["explain"])
+                .args(form)
+                .output()
+                .expect("playpen explain");
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if form.contains(&"--json") {
+                let json: Value = serde_json::from_str(&stdout).expect("JSON");
+                assert_eq!(json["denials"], Value::Null);
+                assert_eq!(json["pid"], 82276);
+            } else {
+                assert!(stdout.contains("\ndenials   unverified\n"), "{stdout}");
+                assert!(stdout.contains("\nstatus    0\n"), "{stdout}");
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                rendered
-                    .lines()
-                    .any(|line| line.starts_with("denials ") && line.contains("/usr/bin/log show ")),
-                "{rendered}"
+                stderr.starts_with("playpen: bug.recording.unverified: ") && stderr.contains(why),
+                "{stderr}"
             );
         }
     }
-}
-
-/// On macOS, when the provoked marker never appears in `log show` before the deadline — even when
-/// `log show` echoes the marker path in its filter banner — `explain --run` faults naming the
-/// cause and writes nothing to stdout, in both human and JSON forms ([#167]).
-///
-/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
-#[test]
-#[cfg(target_os = "macos")]
-fn explain_run_faults_when_the_log_does_not_keep_the_marker() {
-    use std::time::Duration;
-
-    use playpen::code::Code;
-    use playpen::explain::{Args, Error, LogChannel, explain_with};
-
-    let fx = Fixture::new();
-    let output = fx
-        .run(&[&os_bin("sh"), "-c", "exit 0"])
-        .output()
-        .expect("playpen");
-    assert!(output.status.success(), "{output:?}");
-    let id = fx.run_ids().pop().expect("a record");
-    let host = host_for(&fx);
-
-    for json in [false, true] {
-        let mut provoked: Option<PathBuf> = None;
-        let mut polls = 0usize;
-        let mut out = Vec::new();
-        let err = {
-            let mut channel = LogChannel {
-                provoke: Box::new(|path| {
-                    provoked = Some(path.to_owned());
-                    Ok(())
-                }),
-                show: Box::new(|marker| {
-                    polls += 1;
-                    Ok(empty_log_show(marker))
-                }),
-                deadline: Duration::from_millis(30),
-                poll_every: Duration::from_millis(5),
-            };
-            explain_with(&Args::for_run(&id, json), &host, &mut out, &mut channel)
-                .expect_err("missing marker must fault")
-        };
-        let marker = provoked.expect("provoke ran");
-        assert!(
-            !marker.exists(),
-            "marker file is cleaned up even on fault: {}",
-            marker.display()
-        );
-        assert!(polls >= 1, "log show was polled");
-        assert!(
-            out.is_empty(),
-            "a fault writes nothing to stdout: {:?}",
-            String::from_utf8_lossy(&out)
-        );
-        let Error::Fault(fault) = err else {
-            panic!("expected a fault, got {err:?}");
-        };
-        assert_eq!(fault.code, Code::BugLogUnpersisted);
-        assert_eq!(
-            fault.message(),
-            "this host's unified log does not keep Sandbox denials; see #162"
-        );
-    }
-}
-
-/// A run that never launched has no `log show` query to present, and `explain --list` presents
-/// none either, so neither probes the log channel ([#167]).
-///
-/// [#167]: https://github.com/firefly-engineering/playpen/issues/167
-#[test]
-#[cfg(target_os = "macos")]
-fn explain_skips_the_log_probe_when_no_query_is_presented() {
-    use std::time::Duration;
-
-    use playpen::explain::{Args, LogChannel, explain_with};
-
-    let fx = Fixture::new();
-    let refused_id = assert_refused(
-        &fx.playpen(&["run", "--profile", "p", "--agent", "nobody", "--", "x"])
-            .output()
-            .expect("playpen"),
-        "refusal.kind.unknown",
-    );
-    let host = host_for(&fx);
-
-    let mut channel = LogChannel {
-        provoke: Box::new(|_| panic!("probe must not run when no query is presented")),
-        show: Box::new(|_| panic!("log show must not run when no query is presented")),
-        deadline: Duration::from_millis(10),
-        poll_every: Duration::from_millis(5),
-    };
-
-    let mut out = Vec::new();
-    explain_with(
-        &Args::for_run(&refused_id, false),
-        &host,
-        &mut out,
-        &mut channel,
-    )
-    .expect("a refused run has no query to probe for");
-    let human = String::from_utf8(out).expect("utf-8");
-    assert!(human.contains("refusal.kind.unknown"), "{human}");
-
-    let mut out = Vec::new();
-    explain_with(&Args::for_list(false), &host, &mut out, &mut channel)
-        .expect("listing runs presents no query");
-    let listed = String::from_utf8(out).expect("utf-8");
-    assert!(listed.contains(&refused_id), "{listed}");
+    // The ring is listed all the same: it states no denials.
+    assert!(explain(&fx, &["--list"]).contains(id));
 }

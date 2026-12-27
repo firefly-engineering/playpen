@@ -7,9 +7,12 @@
 //! dropping the flag leaves a run playpen would have launched.
 //!
 //! On Linux the trace is Landlock's audit records, read out of the journal behind a ladder of
-//! preconditions. macOS has none: its denials are already in the kernel log under the run's
-//! **denial tag** ([spec §14.2]), so the trace is that log, streamed.
+//! preconditions. macOS has none: its denials reach the live kernel log under the run's
+//! **denial tag** ([spec §14.2]), so the trace is that log, streamed. macOS does not reliably keep
+//! them after that, so there every run is streamed, flag or no flag, into the **recording** that
+//! `explain --run` reads ([ADR 0035]).
 //!
+//! [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
 //! [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
 //! [spec §14.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#145---trace-denials
 

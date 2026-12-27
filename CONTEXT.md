@@ -551,14 +551,23 @@ drain on macOS — is marked
 **unverified** rather than presented as complete, since an empty trace otherwise reads as
 "nothing was denied" — the silent downgrade the whole surface exists to refuse.
 
+## Recording
+
+The denials of one macOS run, streamed from the live kernel log while the run lasts and kept beside
+its **run record**. Every run has one, whether or not a **denial trace** was asked for, because the
+log does not reliably keep a denial once it was shown. `explain --run` reads it only where it can be
+vouched for: seen to attach and to drain by a **mark** at each end, or, of a run still going, seen
+to attach. Asked of any other, it is a **fault**, never an empty list. Linux has none; its journal
+keeps the records.
+
 ## Mark
 
 A **denial** playpen provokes under a run's **denial tag**, in a throwaway sandbox of its own, to
 observe that macOS's log stream has attached before the fork and has drained after the agent
 exits. The macOS counterpart of the **channel self-test**: an observation, never a fixed wait. A
 mark is told from the agent's denials by the message the kernel appends, which the agent cannot
-choose, and is never written into the trace. A mark that never comes leaves the trace
-**unverified**.
+choose, and is never written into the trace or the **recording**. A mark that never comes
+leaves both **unverified**.
 
 ## Channel self-test
 

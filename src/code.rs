@@ -100,10 +100,11 @@ registry! {
     // [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
     BugStatusNoChild => "bug.status.no-child",
     BugStatusUnreadable => "bug.status.unreadable",
-    // Interim fault (#167, until #162 reads denials from a live recording): on a macOS whose
-    // persisted log drops Sandbox denials, `explain --run` cannot tell "no denials" apart from a
-    // silent log, and ADR 0024 / ADR 0016 forbid the vacuous answer.
-    BugLogUnpersisted => "bug.log.unpersisted",
+    // A recording of a run's denials that cannot be vouched for, asked for by `explain --run`: an
+    // empty list would read as "nothing was denied" ([ADR 0035]).
+    //
+    // [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
+    BugRecordingUnverified => "bug.recording.unverified",
 }
 
 impl fmt::Display for Code {
@@ -144,7 +145,7 @@ mod tests {
         for code in [
             Code::BugStatusNoChild,
             Code::BugStatusUnreadable,
-            Code::BugLogUnpersisted,
+            Code::BugRecordingUnverified,
         ] {
             assert!(
                 code.as_str().starts_with("bug."),

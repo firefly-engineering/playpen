@@ -189,9 +189,15 @@ impl Facts {
 /// Open the trace for this run, refusing the flag at the first precondition that does not hold.
 /// `workspace` is a directory playpen owns, where the self-test can make the file it is denied.
 ///
-/// This is the one [`crate::launch`] calls on every launch.
-pub fn open(file: &Path, workspace: &Path, _run: &RunId) -> Result<Tracing, Refusal> {
-    open_with(Facts::probed(), file, workspace)
+/// This is the one [`crate::launch`] calls on every launch. `file` is the flag's operand, and
+/// without the flag there is nothing to open: the journal keeps what macOS's log does not.
+pub fn open(
+    file: Option<&Path>,
+    workspace: &Path,
+    _run: &RunId,
+) -> Result<Option<Tracing>, Refusal> {
+    file.map(|file| open_with(Facts::probed(), file, workspace))
+        .transpose()
 }
 
 /// [`open`], with the preconditions handed in rather than probed.
@@ -463,6 +469,11 @@ impl Tracing {
     /// covers one process.
     pub fn domain(&self) -> Option<&str> {
         self.domain.as_deref()
+    }
+
+    /// The recording every run keeps on macOS, which Linux has none of: the journal is the record.
+    pub fn recording(&self) -> Option<crate::record::RecordingState> {
+        None
     }
 
     /// Drop this domain's records from the trace from now on.
@@ -1781,8 +1792,9 @@ mod tests {
     #[test]
     fn this_host_answers_the_ladder() {
         let dir = tempdir();
-        match open(&dir.join("trace"), &dir, &RunId::allocate().expect("id")) {
-            Ok(tracing) => assert!(tracing.file().exists()),
+        let run = RunId::allocate().expect("id");
+        match open(Some(&dir.join("trace")), &dir, &run) {
+            Ok(tracing) => assert!(tracing.expect("the flag was given").file().exists()),
             Err(refusal) => assert!(
                 matches!(
                     refusal.code,
