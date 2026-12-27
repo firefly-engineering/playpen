@@ -84,9 +84,10 @@ jobs:
         run: brew list --versions openssl@4 || brew install openssl@4
       # Bounded on its own, below the job's budget: the proxy tests block on socket reads with no
       # deadline of their own, so this is the step that hangs when one of them wedges.
+      # `--no-fail-fast` runs every test binary, enforcement included, even if an earlier one fails.
       - name: Test
         timeout-minutes: 10
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   # The dev shell takes its Rust version from rust-toolchain.toml; evaluating it on every system
   # fails if toolbox does not ship that version, so the two can never drift apart unnoticed.
