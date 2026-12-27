@@ -25,6 +25,39 @@ fn explain(fx: &Fixture, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("utf-8")
 }
 
+/// `explain --run <id>` of a run this host launched, in its `--json` form when `json`: its stdout,
+/// having opened no record of its own. On macOS the denials beside the record rest on the host's
+/// log, which is not what these callers ask about and may be too slow to vouch for. Then the
+/// record is printed all the same, and the one fault that may follow it is that one
+/// ([#180](https://github.com/firefly-engineering/playpen/issues/180)).
+fn explain_run(fx: &Fixture, id: &str, json: bool) -> String {
+    let before = fx.run_ids();
+    let mut command = fx.playpen(&["explain", "--run", id]);
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().expect("playpen explain");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if vouched_for(&fx.record(id)) {
+        assert!(output.status.success(), "{output:?}");
+        assert!(stderr.is_empty(), "{output:?}");
+    } else {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            stderr.starts_with("playpen: bug.recording.unverified: "),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fx.run_ids(), before, "explain launches nothing");
+    String::from_utf8(output.stdout).expect("utf-8")
+}
+
+/// Whether `explain --run` can state the denials of the ended run `record` is of. Linux keeps no
+/// recording to vouch for.
+fn vouched_for(record: &Value) -> bool {
+    !cfg!(target_os = "macos") || record["denial_recording"]["state"] == "drained"
+}
+
 /// Exactly one stderr line `playpen: <code>: …`, with no run id, since `explain` has no run of
 /// its own; exit 125, and nothing on stdout.
 fn assert_explain_refused(output: &Output, code: &str) {
@@ -52,8 +85,7 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
     let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let id = fx.run_ids().pop().expect("a record");
 
-    let mut json: Value =
-        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
+    let mut json: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
     let denials = json
         .as_object_mut()
         .and_then(|fields| fields.remove("denials"))
@@ -64,7 +96,7 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
         "the JSON form is the stored record, beside the denials"
     );
 
-    let human = explain(&fx, &["--run", &id]);
+    let human = explain_run(&fx, &id, false);
     let field = |name: &str| {
         human
             .lines()
@@ -93,13 +125,17 @@ fn explain_run_replays_a_stored_record_in_both_forms() {
                 human.lines().filter(|l| l.starts_with("denied ")).count(),
                 denials.len()
             );
-            // Spelled out rather than taken from the backend: this is the shape §14.2 states.
-            assert_eq!(json["denial_tag"], format!("playpen-run-{id}"));
-            assert_eq!(json["denial_recording"]["state"], "drained", "{json}");
         }
-        _ => assert_eq!(field("denials"), "-"),
+        _ if vouched_for(&json) => assert_eq!(field("denials"), "-"),
+        _ => assert_eq!(field("denials"), "unverified"),
     }
-    assert_eq!(denials.is_array(), cfg!(target_os = "macos"), "{denials}");
+    if cfg!(target_os = "macos") {
+        // Spelled out rather than taken from the backend: this is the shape §14.1 states.
+        assert_eq!(json["denial_tag"], format!("playpen-run-{id}"));
+        assert_eq!(denials.is_array(), vouched_for(&json), "{denials}");
+    } else {
+        assert!(denials.is_null(), "{denials}");
+    }
     let root = fx.root().canonicalize().expect("root");
     assert!(
         human
@@ -168,11 +204,10 @@ fn explain_run_states_the_environment_the_child_was_given() {
 
     // Both forms, as §14.2 asks ([spec §14.2]): the JSON replay is the stored record, so the
     // environment reaches it by the same route every other field does.
-    let replayed: Value =
-        serde_json::from_str(&explain(&fx, &["--run", &id, "--json"])).expect("JSON");
+    let replayed: Value = serde_json::from_str(&explain_run(&fx, &id, true)).expect("JSON");
     assert_eq!(replayed["env"], stored["env"]);
 
-    let human = explain(&fx, &["--run", &id]);
+    let human = explain_run(&fx, &id, false);
     assert!(
         human.lines().any(|line| line.contains("CARGO_HOME=/cargo")
             && line.contains("(from profile:p.env.set.CARGO_HOME)")),
