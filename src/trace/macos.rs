@@ -2,8 +2,15 @@
 //!
 //! There are no preconditions to refuse on ([spec §14.5]). The kernel logs every denial in the
 //! confined tree under the run's **denial tag** ([`crate::backend::denial_tag`]), so the trace is
-//! `log stream` filtered on that tag, drained through playpen. The stream starts when the trace is
-//! opened, before the fork, because `log stream` shows nothing logged before it attached.
+//! the `log stream` of those, filtered on that tag and drained through playpen. The stream is
+//! joined when the trace is opened, before the fork, because `log stream` shows nothing logged
+//! before it attached.
+//!
+//! One `log stream` serves all of a user's runs, because each costs a share of a core whatever it
+//! is asked to match ([#221]). It belongs to a **streamer**: a detached process, started by the
+//! first run, that listens on a socket in the state directory and hands each run the lines
+//! carrying its tag. It ends a few seconds after the last run leaves. If it dies, every run that
+//! has joined it sees the stream end, and its recording is unverified from that point.
 //!
 //! Every run is streamed, because the log does not reliably keep a denial once it was shown
 //! ([ADR 0035]): the denials go into the run's **recording**, beside its record, and into the file
@@ -16,19 +23,28 @@
 //! denials by the message the kernel appends, which is the profile's and never the agent's to
 //! choose.
 //!
+//! [#221]: https://github.com/firefly-engineering/playpen/issues/221
 //! [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
 //! [spec §14.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#145---trace-denials
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::backend::DENIAL_TAG_PREFIX;
 use crate::code::Code;
 use crate::record::{self, RecordingState, RunId, UNVERIFIED};
 use crate::refusal::Refusal;
@@ -51,19 +67,44 @@ const MARK_EVERY: Duration = Duration::from_millis(100);
 /// Why a stream that did not last the run leaves a gap.
 const ENDED: &str = "the log stream ended mid-run";
 
-/// Runs the stream for exactly as long as playpen lives. Every run has one, and `log stream` would
-/// outlast a playpen that was killed or aborted: it writes only when a denial matches, so it would
-/// never meet the closed pipe. This shell waits on a stdin only playpen holds open, and takes its
+/// How long the streamer waits, with no run joined, before it ends. A run that is about to start
+/// another, or a launch that is joining as the last one leaves, keeps the stream it would
+/// otherwise have to start again.
+#[cfg(not(test))]
+const IDLE_GRACE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// How soon a run that cannot join the streamer starts one again: the one it started may have
+/// lost the election to a streamer that was on its way out.
+const RESTART_AFTER: Duration = Duration::from_millis(500);
+
+/// The streamer's socket, and the lock whose holder is the streamer, in the state directory. Short,
+/// because a socket's path is limited to [`socket_path`]'s bound.
+const SOCKET: &str = "denials.sock";
+const LOCK: &str = "denials.lock";
+
+/// The first argument with which the playpen binary is the streamer, followed by the state
+/// directory. It is not a subcommand: the binary is started so by a run and by nothing else, so it
+/// is left out of `--help` and parsed by [`streamer`] before the command line is.
+pub const STREAMER_ARG: &str = "__denial-streamer";
+
+/// Runs the stream for exactly as long as its streamer lives. `log stream` would outlast a
+/// streamer that was killed or aborted: it writes only when a denial matches, so it would never
+/// meet the closed pipe. This shell waits on a stdin only the streamer holds open, and takes its
 /// process group, which is its own, down with it. It closes its stdout, so that the stream's end
 /// is seen as one. `KILL`, because a caller that ignores `TERM` has every process here ignore it.
 const TETHER: &str = r#""$@" 2>&1 & exec >&-; read -r _; kill -s KILL 0"#;
 
 /// The system's two programs a trace is made with, by path: `log` alone is a zsh builtin. A value,
-/// so a test can stand in for a log it cannot make fail.
+/// so a test can stand in for a log it cannot make fail. It also says how a streamer is started,
+/// because a test has no playpen binary to start one with.
 #[derive(Debug, Clone)]
 struct Programs {
     log: PathBuf,
     sandbox_exec: PathBuf,
+    /// Start a streamer for the state directory, which need not have bound its socket on return.
+    start: fn(&Programs, &Path) -> Result<(), String>,
 }
 
 impl Programs {
@@ -71,11 +112,13 @@ impl Programs {
         Self {
             log: "/usr/bin/log".into(),
             sandbox_exec: "/usr/bin/sandbox-exec".into(),
+            start: reexec,
         }
     }
 }
 
-/// One run's denials being collected: the `log stream` draining into its files.
+/// One run's denials being collected: its share of the streamer's `log stream`, draining into its
+/// files.
 #[derive(Debug)]
 pub struct Tracing {
     /// The file the operator named, where `--trace-denials` was given.
@@ -86,22 +129,20 @@ pub struct Tracing {
     recording: RecordingState,
 }
 
-/// A `log stream` seen to attach. Read on the supervisor's own thread until the fork, because the
-/// supervisor must be single-threaded through it ([`crate::supervisor`]), and by a drain thread
-/// from then on, as the Linux trace's journal is.
+/// A connection to the streamer seen to attach. Read on the supervisor's own thread until the
+/// fork, because the supervisor must be single-threaded through it ([`crate::supervisor`]), and by
+/// a drain thread from then on, as the Linux trace's journal is.
 #[derive(Debug)]
 struct Stream {
-    /// The [`TETHER`], leading a process group that holds the stream.
-    child: Child,
+    /// The same connection as the one being read, so that [`Stream::finish`] can end the read.
+    conn: UnixStream,
     programs: Programs,
     tag: String,
-    /// Until the drain starts: the stream's stdout, what was read of it past the open mark, and
-    /// the files.
-    pending: Option<(ChildStdout, Vec<u8>, Sinks)>,
+    /// Until the drain starts: the connection, what was read of it past the open mark, and the
+    /// files.
+    pending: Option<(UnixStream, Vec<u8>, Sinks)>,
     /// Once it has: the thread writing each denial into the files, and the marks it saw instead.
     drain: Option<(JoinHandle<Sinks>, Receiver<Mark>)>,
-    /// Whether [`Stream::finish`] has reaped the child, after which its pid may name another's.
-    reaped: bool,
 }
 
 /// Where each denial is written.
@@ -269,7 +310,7 @@ fn open_with(
     // cannot drift. It is a run id behind a fixed prefix, so it needs no quoting in a predicate.
     let stream = crate::backend::denial_tag(run)
         .ok_or_else(|| "the run has no denial tag to stream".to_string())
-        .and_then(|tag| stream(programs, sinks, tag));
+        .and_then(|tag| stream(programs, state, sinks, tag));
     Ok(Tracing {
         trace: trace.map(Path::to_owned),
         recording: match &stream {
@@ -280,51 +321,343 @@ fn open_with(
     })
 }
 
-/// Start `log stream` on `tag`'s denials and wait, on this thread, for it to attach.
-fn stream(programs: Programs, mut sinks: Sinks, tag: String) -> Result<Stream, String> {
-    // Nothing of it reaches playpen's stderr, which a trace never writes to. One JSON object per line, so a
-    // denial is read by field rather than picked out of text, and the stream's banner, which is
-    // not JSON, falls away. A process group of its own, so a `^C` at the terminal, which is the
-    // agent's to handle, does not end the stream of a run that goes on.
-    let mut child = Command::new("/bin/sh")
+/// Join the streamer's stream of `tag`'s denials, starting a streamer where there is none, and
+/// wait, on this thread, for it to attach.
+fn stream(
+    programs: Programs,
+    state: &Path,
+    mut sinks: Sinks,
+    tag: String,
+) -> Result<Stream, String> {
+    // A streamer that was ending as this run joined it drops the connection before the open mark
+    // can come back through it. That says nothing of the log, so join once more, which finds or
+    // starts another.
+    // shortcut: the second join has a budget of its own, so a launch may wait twice as long as the
+    // marks' budget, upgrade to one shared deadline if that is ever felt.
+    let mut again = true;
+    loop {
+        let conn = join(&programs, state, &tag)?;
+        let attached = attach(&conn, &mut sinks, &programs.sandbox_exec, &tag)
+            .map_err(|why| format!("the log stream was not seen to attach: {why}"))?;
+        match attached {
+            Some(past) => {
+                let conn_for_finish = conn
+                    .try_clone()
+                    .map_err(|err| format!("the log stream could not be shared: {err}"))?;
+                return Ok(Stream {
+                    conn: conn_for_finish,
+                    programs,
+                    tag,
+                    pending: Some((conn, past, sinks)),
+                    drain: None,
+                });
+            }
+            None if again => again = false,
+            None => return Err("the log stream was not seen to attach: the stream ended".into()),
+        }
+    }
+}
+
+/// The streamer's socket in `state`, or why there cannot be one: a socket's path has a bound that
+/// the state directory may exceed.
+fn socket_path(state: &Path) -> Result<PathBuf, String> {
+    let path = state.join(SOCKET);
+    // SAFETY: `sockaddr_un` is plain data, for which all zeroes is a valid value; only its size is
+    // read.
+    let room = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
+        .sun_path
+        .len()
+        - 1;
+    let len = path.as_os_str().len();
+    if len > room {
+        return Err(format!(
+            "the state directory is too deep for the log streamer's socket: {} is {len} bytes and a socket path may have {room}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Connect to the streamer and say which run's denials are wanted, starting a streamer if nothing
+/// answers, and again every [`RESTART_AFTER`] while nothing does, until [`MARK_BUDGET`] is out.
+fn join(programs: &Programs, state: &Path, tag: &str) -> Result<UnixStream, String> {
+    let socket = socket_path(state)?;
+    let deadline = Instant::now() + MARK_BUDGET;
+    let mut started: Option<Instant> = None;
+    loop {
+        let err = match UnixStream::connect(&socket) {
+            Ok(mut conn) => match conn.write_all(format!("{tag}\n").as_bytes()) {
+                Ok(()) => return Ok(conn),
+                Err(err) => err,
+            },
+            Err(err) => err,
+        };
+        if started.is_none_or(|at| at.elapsed() >= RESTART_AFTER) {
+            (programs.start)(programs, state)?;
+            started = Some(Instant::now());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the log streamer could not be joined within {MARK_BUDGET:?}: {err}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Start the streamer as playpen's own binary, detached: double-forked by a shell that is waited
+/// for at once, so that it is launchd's child and never one of the supervisor's, whose exits the
+/// supervisor must not see, and in a process group of its own, so that a `^C` meant for the agent
+/// does not end the stream of the other runs.
+fn reexec(_programs: &Programs, state: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("the log streamer's program is unknown: {err}"))?;
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#""$@" </dev/null >/dev/null 2>&1 &"#, "sh"])
+        .arg(exe)
+        .args([STREAMER_ARG])
+        .arg(state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .status()
+        .map_err(|err| format!("the log streamer could not be started: {err}"))?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("the log streamer could not be started: {status}"))
+}
+
+/// The streamer, if `args` are the ones [`reexec`] starts it with, and the status it ends with.
+/// Called before the command line is parsed, so the entry stays out of the CLI.
+pub fn streamer(args: &[OsString]) -> Option<i32> {
+    let [_, flag, state] = args else { return None };
+    if flag != STREAMER_ARG {
+        return None;
+    }
+    reapable();
+    Some(match serve(&Programs::host(), Path::new(state)) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    })
+}
+
+/// What reaches the streamer's loop.
+enum Event {
+    /// A line of the stream.
+    Line(String),
+    /// The stream ended.
+    LogEnded,
+    /// A run asked for the denials under `tag`, and is written to through the connection.
+    Joined(u64, String, UnixStream),
+    /// A run's connection ended.
+    Left(u64),
+}
+
+/// Who a line of the stream is for.
+enum Audience {
+    /// Every run: the log lost messages, and nobody can tell whose.
+    Everyone,
+    /// The run whose tag begins the last line of the message, which the agent cannot choose.
+    Last(String),
+    /// Nobody: the banner, or an entry with no message.
+    Nobody,
+}
+
+fn audience(line: &str) -> Audience {
+    if line.starts_with(DROPPED) {
+        return Audience::Everyone;
+    }
+    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Audience::Nobody;
+    };
+    if entry["eventType"] == LOSS {
+        return Audience::Everyone;
+    }
+    match entry["eventMessage"].as_str() {
+        Some(message) => Audience::Last(message.rsplit('\n').next().unwrap_or("").to_owned()),
+        None => Audience::Nobody,
+    }
+}
+
+/// Spawn the `log stream` of every run's denials under the [`TETHER`], in a process group of its
+/// own. Nothing of it reaches the streamer's stderr. One JSON object per line, so a denial is
+/// read by field rather than picked out of text, and the banner, which is not JSON, falls away.
+fn tethered(programs: &Programs) -> std::io::Result<Child> {
+    Command::new("/bin/sh")
         .args(["-c", TETHER, "sh"])
         .arg(&programs.log)
         .args(["stream", "--style", "ndjson", "--predicate"])
         .arg(format!(
-            "sender == \"Sandbox\" AND eventMessage CONTAINS \"{tag}\""
+            "sender == \"Sandbox\" AND eventMessage CONTAINS \"{DENIAL_TAG_PREFIX}\""
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|err| format!("the unified log could not be streamed: {err}"))?;
-    let out = child.stdout.take();
-    // Held by the stream from here, so a failure below kills the child as it drops.
-    let mut stream = Stream {
-        child,
-        programs,
-        tag,
-        pending: None,
-        drain: None,
-        reaped: false,
+}
+
+/// Be the streamer of `state`, unless there is one: one `log stream`, whose lines are handed to the
+/// runs joined by their tags. Ends when no run has been joined for [`IDLE_GRACE`] or when the log
+/// does, closing every connection, and takes its `log` with it either way.
+fn serve(programs: &Programs, state: &Path) -> Result<(), String> {
+    let socket = socket_path(state)?;
+    let lock = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(state.join(LOCK))
+        .map_err(|err| format!("the streamer's lock could not be opened: {err}"))?;
+    // SAFETY: a valid descriptor, which `lock` holds open until the streamer is done.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        // Another streamer is alive, and it is the one to join.
+        return if err.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(())
+        } else {
+            Err(format!("the streamer's lock could not be taken: {err}"))
+        };
+    }
+    // Holding the lock, whatever is here is a dead streamer's.
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket)
+        .map_err(|err| format!("the streamer's socket could not be bound: {err}"))?;
+    std::fs::set_permissions(&socket, PermissionsExt::from_mode(0o600))
+        .map_err(|err| format!("the streamer's socket could not be restricted: {err}"))?;
+    let mut log =
+        tethered(programs).map_err(|err| format!("the log could not be streamed: {err}"))?;
+    let (send, events) = channel();
+    if let Some(out) = log.stdout.take() {
+        let send = send.clone();
+        std::thread::spawn(move || {
+            let mut out = BufReader::new(out);
+            let mut line = Vec::new();
+            while out.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+                let _ = send.send(Event::Line(String::from_utf8_lossy(&line).into_owned()));
+                line.clear();
+            }
+            let _ = send.send(Event::LogEnded);
+        });
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let accepting = Arc::clone(&done);
+    std::thread::spawn(move || {
+        for (id, conn) in (1..).zip(listener.incoming()) {
+            if accepting.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(conn) = conn {
+                let send = send.clone();
+                std::thread::spawn(move || greet(id, conn, &send));
+            }
+        }
+    });
+    let mut conns: HashMap<u64, (String, UnixStream)> = HashMap::new();
+    let mut idle_since = Some(Instant::now());
+    loop {
+        let wait = idle_since.map_or(IDLE_GRACE, |at| IDLE_GRACE.saturating_sub(at.elapsed()));
+        match events.recv_timeout(wait) {
+            Ok(Event::Line(line)) => hand_out(&line, &mut conns),
+            Ok(Event::Joined(id, tag, conn)) => {
+                conns.insert(id, (tag, conn));
+            }
+            Ok(Event::Left(id)) => {
+                conns.remove(&id);
+            }
+            Ok(Event::LogEnded) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        idle_since = match (conns.is_empty(), idle_since) {
+            (true, at) => Some(at.unwrap_or_else(Instant::now)),
+            (false, _) => None,
+        };
+        if idle_since.is_some_and(|at| at.elapsed() >= IDLE_GRACE) {
+            break;
+        }
+    }
+    // The whole group, whether or not the shell leading it is still alive.
+    if let Ok(group) = libc::pid_t::try_from(log.id()) {
+        // SAFETY: the group is the child's own, made by `process_group(0)`, and the child is not
+        // reaped yet, so its id names nothing else.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = log.wait();
+    for (_, conn) in conns.values() {
+        let _ = conn.shutdown(Shutdown::Both);
+    }
+    done.store(true, Ordering::SeqCst);
+    // `accept` is woken by a connection of its own, which `done` makes it drop. It is not waited
+    // for: if the socket was removed under the streamer there is nothing to wake it with, and the
+    // process is about to end.
+    let _ = UnixStream::connect(&socket);
+    let _ = std::fs::remove_file(&socket);
+    drop(lock);
+    Ok(())
+}
+
+/// Write `line` to the runs it is for. A run whose connection cannot be written to is dropped: it
+/// is gone, or it reads too slowly to hold the others up, and either way it sees the stream end.
+fn hand_out(line: &str, conns: &mut HashMap<u64, (String, UnixStream)>) {
+    let audience = audience(line);
+    let line = if line.ends_with('\n') {
+        line.to_owned()
+    } else {
+        format!("{line}\n")
     };
-    let out = out.ok_or("the log stream has no stdout")?;
-    let past = attach(&out, &mut sinks, &stream.programs.sandbox_exec, &stream.tag)
-        .map_err(|why| format!("the log stream was not seen to attach: {why}"))?;
-    stream.pending = Some((out, past, sinks));
-    Ok(stream)
+    conns.retain(|_, (tag, conn)| {
+        let wanted = match &audience {
+            Audience::Everyone => true,
+            Audience::Last(last) => last.starts_with(tag.as_str()),
+            Audience::Nobody => false,
+        };
+        let kept = !wanted || conn.write_all(line.as_bytes()).is_ok();
+        if !kept {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        kept
+    });
+}
+
+/// Read which run's denials a connection wants, hand the connection to the loop, and report when it
+/// ends. A connection that does not say within [`MARK_BUDGET`], or whose tag is not a run's, is
+/// closed: a tag that is only a prefix would be handed every run's denials.
+fn greet(id: u64, conn: UnixStream, send: &Sender<Event>) {
+    let _ = conn.set_read_timeout(Some(MARK_BUDGET));
+    let _ = conn.set_write_timeout(Some(MARK_BUDGET));
+    let Ok(writer) = conn.try_clone() else { return };
+    let mut reader = BufReader::new(conn.take(256));
+    let mut tag = String::new();
+    let wanted = reader.read_line(&mut tag).is_ok()
+        && tag
+            .trim_end()
+            .strip_prefix(DENIAL_TAG_PREFIX)
+            .and_then(RunId::parse)
+            .is_some();
+    if !wanted {
+        let _ = writer.shutdown(Shutdown::Both);
+        return;
+    }
+    let _ = writer.set_read_timeout(None);
+    let _ = send.send(Event::Joined(id, tag.trim_end().to_owned(), writer));
+    // Whatever else a run says is nothing; its end is what is waited for.
+    let mut reader = reader.into_inner().into_inner();
+    let mut sink = [0; 64];
+    while reader.read(&mut sink).is_ok_and(|read| read > 0) {}
+    let _ = send.send(Event::Left(id));
 }
 
 /// Provoke the open mark every [`MARK_EVERY`] until it comes through: one made before the stream
-/// attached is never shown. No thread: the pipe is polled. Returns what was read past the mark.
+/// attached is never shown. No thread: the connection is polled. Returns what was read past the
+/// mark, or `None` if the streamer ended the connection first.
 fn attach(
-    out: &ChildStdout,
+    conn: &UnixStream,
     sinks: &mut Sinks,
     sandbox_exec: &Path,
     tag: &str,
-) -> Result<Vec<u8>, String> {
-    let fd = out.as_raw_fd();
+) -> Result<Option<Vec<u8>>, String> {
+    let fd = conn.as_raw_fd();
     let deadline = Instant::now() + MARK_BUDGET;
     let mut read = Vec::new();
     loop {
@@ -334,15 +667,15 @@ fn attach(
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one valid `pollfd`, on a descriptor `out` holds open.
+        // SAFETY: one valid `pollfd`, on a descriptor `conn` holds open.
         let polled = unsafe { libc::poll(&mut ready, 1, MARK_EVERY.as_millis() as libc::c_int) };
         if polled > 0 {
             let mut chunk = [0; 8192];
-            // SAFETY: `chunk` is writable for its length, and `fd` is held open by `out`. One
+            // SAFETY: `chunk` is writable for its length, and `fd` is held open by `conn`. One
             // read, which `poll` said will not block; a partial line waits for the next.
             let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             match got {
-                0 => return Err("the stream ended".into()),
+                0 => return Ok(None),
                 n if n < 0 => return Err(std::io::Error::last_os_error().to_string()),
                 n => read.extend_from_slice(&chunk[..n as usize]),
             }
@@ -350,7 +683,7 @@ fn attach(
         while let Some(end) = read.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = read.drain(..=end).collect();
             if sort(&String::from_utf8_lossy(&line), tag, sinks) == Some(Mark::Open) {
-                return Ok(read);
+                return Ok(Some(read));
             }
         }
         if Instant::now() > deadline {
@@ -362,12 +695,12 @@ fn attach(
 impl Stream {
     /// Hand the stream to a drain thread, if it has not been already. Only after the fork.
     fn drain(&mut self) -> &Receiver<Mark> {
-        if let Some((out, past, mut sinks)) = self.pending.take() {
+        if let Some((conn, past, mut sinks)) = self.pending.take() {
             let (send, marks) = channel();
             let tag = self.tag.clone();
             let drain = std::thread::spawn(move || {
                 let mut stopping = false;
-                let lines = BufReader::new(Cursor::new(past).chain(out)).lines();
+                let lines = BufReader::new(Cursor::new(past).chain(conn)).lines();
                 for line in lines.map_while(Result::ok) {
                     if let Some(mark) = sort(&line, &tag, &mut sinks) {
                         stopping |= mark == Mark::Stop;
@@ -410,20 +743,12 @@ impl Stream {
         }
     }
 
-    /// Kill the stream, wait for its drain, and hand back the files with all it had in them.
-    /// `None` before the drain started, and once it has been handed back.
+    /// Leave the stream, wait for its drain, and hand back the files with all it had in them.
+    /// `None` before the drain started, and once it has been handed back. The streamer is not
+    /// this run's to end: it ends itself with the last run.
     fn finish(&mut self) -> Option<Sinks> {
-        if !self.reaped {
-            // The whole group, whether or not the shell leading it is still alive: the stream
-            // outlasting it would hold the drain below for ever.
-            if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
-                // SAFETY: the group is the child's own, made by `process_group(0)`, and the child
-                // is not reaped yet, so its id names nothing else.
-                unsafe { libc::killpg(group, libc::SIGKILL) };
-            }
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
+        // Ends the drain's read, whether or not the streamer is still there to end it.
+        let _ = self.conn.shutdown(Shutdown::Both);
         let (drain, _) = self.drain.take()?;
         drain.join().ok()
     }
@@ -488,9 +813,8 @@ impl Tracing {
     }
 }
 
-/// A stream is killed when dropped, whether stopped or not — the run was refused after the trace
-/// opened: a std `Child` is not killed on drop. Where playpen dies without dropping anything, the
-/// [`TETHER`] does it instead.
+/// A stream is left when dropped, whether stopped or not — the run was refused after the trace
+/// opened. Where playpen dies without dropping anything, the kernel closes the connection.
 impl Drop for Stream {
     fn drop(&mut self) {
         self.finish();
@@ -502,9 +826,32 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A state directory for one run, and a log that is a file: the stream follows it, and a mark
-    /// provoked is a line appended to it. What the real programs do is the enforcement suite's to
-    /// show; this is what playpen makes of what they say.
+    /// Start the streamer on a thread, which is all a test can do: it has no playpen binary to
+    /// start. The thread ends as the streamer does.
+    fn on_a_thread(programs: &Programs, state: &Path) -> Result<(), String> {
+        let (programs, state) = (programs.clone(), state.to_owned());
+        std::thread::spawn(move || serve(&programs, &state));
+        Ok(())
+    }
+
+    /// Whether a process of this id is alive.
+    fn alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Poll until `done`, which is a deadline's worth of waiting and no more.
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A state directory for the runs, and a log that is a file: the streamer follows it, and a
+    /// mark provoked is a line appended to it. What the real programs do is the enforcement suite's
+    /// to show; this is what playpen makes of what they say.
     struct Fake {
         dir: tempfile::TempDir,
         run: RunId,
@@ -519,7 +866,11 @@ mod tests {
                 dir,
                 run: RunId::allocate().expect("id"),
             };
-            fake.program("log", r#"exec tail -n +1 -f "${0%/*}/kernel""#);
+            // Says which process it is, so a test can end the log as the kernel never would.
+            fake.program(
+                "log",
+                r#"echo $$ >"${0%/*}/log.pid"; exec tail -n +1 -f "${0%/*}/kernel""#,
+            );
             // The profile is `$2`, and the message its one deny carries is what the kernel logs.
             fake.program(
                 "sandbox-exec",
@@ -535,21 +886,43 @@ printf '{"timestamp":"T","eventMessage":"Sandbox: true(1) deny(1) process-exec* 
             std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).expect("chmod");
         }
 
-        fn open(&self, trace: Option<&Path>) -> Tracing {
-            let programs = Programs {
+        fn programs(&self) -> Programs {
+            Programs {
                 log: self.dir.path().join("log"),
                 sandbox_exec: self.dir.path().join("sandbox-exec"),
-            };
-            open_with(programs, trace, self.dir.path(), &self.run).expect("opened")
+                start: on_a_thread,
+            }
+        }
+
+        fn open(&self, trace: Option<&Path>) -> Tracing {
+            self.open_run(&self.run, trace)
+        }
+
+        fn open_run(&self, run: &RunId, trace: Option<&Path>) -> Tracing {
+            open_with(self.programs(), trace, self.dir.path(), run).expect("opened")
+        }
+
+        /// The process id of the log the streamer last started.
+        fn log(&self) -> libc::pid_t {
+            let pid = std::fs::read_to_string(self.dir.path().join("log.pid")).expect("a log");
+            pid.trim().parse().expect("a pid")
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.dir.path().join(SOCKET)
         }
 
         /// The kernel logs a denial of `path` to a process in the run's tree.
         fn deny(&self, path: &str) {
-            self.show(&self.denial(path));
+            self.deny_as(&self.run, path);
         }
 
-        fn denial(&self, path: &str) -> String {
-            let tag = crate::backend::denial_tag(&self.run).expect("a tag");
+        fn deny_as(&self, run: &RunId, path: &str) {
+            self.show(&self.denial(run, path));
+        }
+
+        fn denial(&self, run: &RunId, path: &str) -> String {
+            let tag = crate::backend::denial_tag(run).expect("a tag");
             let entry = serde_json::json!({
                 "timestamp": "T",
                 "eventMessage": format!("Sandbox: cat(7) deny(1) file-read-data {path}\n{tag}"),
@@ -569,7 +942,11 @@ printf '{"timestamp":"T","eventMessage":"Sandbox: true(1) deny(1) process-exec* 
         }
 
         fn recorded(&self) -> String {
-            let path = record::recording_path(self.dir.path(), &self.run);
+            self.recorded_of(&self.run)
+        }
+
+        fn recorded_of(&self, run: &RunId) -> String {
+            let path = record::recording_path(self.dir.path(), run);
             std::fs::read_to_string(path).expect("the recording")
         }
     }
@@ -664,24 +1041,24 @@ printf '{"timestamp":"T","eventMessage":"Sandbox: true(1) deny(1) process-exec* 
         assert!(unverified(&tracing).contains("written"), "{tracing:?}");
     }
 
-    /// A playpen that was killed drops nothing. The stream ends with it all the same, by the stdin
-    /// only playpen held open: its stdout reaches its end, so nothing is left holding it.
+    /// A streamer that was killed drops nothing. Its log ends with it all the same, by the stdin
+    /// only the streamer held open: the log's stdout reaches its end, so nothing is left holding it.
     #[test]
-    fn a_stream_does_not_outlive_a_playpen_that_was_killed() {
+    fn a_log_does_not_outlive_a_streamer_that_was_killed() {
         let fake = Fake::new();
-        let mut tracing = fake.open(None);
-        let stream = tracing.stream.as_mut().expect("streaming");
-        stream.drain();
-        drop(stream.child.stdin.take());
-        let started = Instant::now();
-        while !stream.drain.as_ref().expect("draining").0.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(10), "still going");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Said in the recording itself, before the run ends and the record can say it.
-        assert_eq!(fake.recorded(), format!("{UNVERIFIED}{ENDED}\n"));
-        assert_eq!(tracing.stop(), None);
-        assert_eq!(unverified(&tracing), ENDED);
+        let mut log = tethered(&fake.programs()).expect("started");
+        let group = log.id() as libc::pid_t;
+        let mut out = log.stdout.take().expect("stdout");
+        drop(log.stdin.take());
+        let (done, ended) = channel();
+        std::thread::spawn(move || done.send(std::io::copy(&mut out, &mut std::io::sink())));
+        ended
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the log is still going")
+            .expect("read");
+        let _ = log.wait();
+        // SAFETY: signal 0 only asks whether the group exists.
+        assert_ne!(unsafe { libc::killpg(group, 0) }, 0, "the log outlived it");
     }
 
     /// A run that made no denial is traced to an empty file, vouched for: the stream was seen to
@@ -691,10 +1068,13 @@ printf '{"timestamp":"T","eventMessage":"Sandbox: true(1) deny(1) process-exec* 
     fn a_run_without_denials_is_traced_empty_and_verified() {
         let fake = Fake::new();
         let file = fake.dir.path().join("trace");
-        // The host's own programs, not the fake's.
-        let mut tracing = open(Some(&file), fake.dir.path(), &fake.run)
-            .expect("opened")
-            .expect("every run is recorded");
+        // The host's own programs, not the fake's, with the streamer on a thread.
+        let programs = Programs {
+            start: on_a_thread,
+            ..Programs::host()
+        };
+        let mut tracing =
+            open_with(programs, Some(&file), fake.dir.path(), &fake.run).expect("opened");
         assert_eq!(tracing.stop(), None);
         assert_eq!(tracing.recording(), Some(RecordingState::Drained));
         assert_eq!(std::fs::read_to_string(&file).expect("the trace"), "");
@@ -735,36 +1115,104 @@ printf '{"timestamp":"T","eventMessage":"Sandbox: true(1) deny(1) process-exec* 
         );
     }
 
-    /// A stream that ended before the run did may have missed denials, and the trace says so.
+    /// A stream that ended before the run did may have missed denials, and the trace says so. The
+    /// streamer ends with its log, closing the connection, and the next run starts another.
     #[test]
     fn a_stream_that_ended_mid_run_leaves_the_trace_unverified() {
         let fake = Fake::new();
         let file = fake.dir.path().join("trace");
         let mut tracing = fake.open(Some(&file));
         tracing.follow(0, SystemTime::now());
-        let group = tracing.stream.as_ref().expect("streaming").child.id() as libc::pid_t;
-        // SAFETY: the group is the stream's own, and its leader is not reaped.
-        assert_eq!(unsafe { libc::killpg(group, libc::SIGKILL) }, 0);
+        let log = fake.log();
+        // SAFETY: the pid is the fake log's, which the streamer has not reaped, being its shell's.
+        assert_eq!(unsafe { libc::kill(log, libc::SIGKILL) }, 0);
+        eventually("the streamer outlived its log", || !fake.socket().exists());
         let why = tracing.stop().expect("unverified");
         assert!(why.contains("ended mid-run"), "{why}");
         let written = std::fs::read_to_string(&file).expect("the trace");
         assert_eq!(written, format!("# playpen: unverified: {why}\n"));
         assert_eq!(unverified(&tracing), why);
+        assert_eq!(fake.recorded(), format!("{UNVERIFIED}{ENDED}\n"));
+        let mut next = fake.open_run(&RunId::allocate().expect("id"), None);
+        assert_eq!(next.recording(), Some(RecordingState::Attached));
+        assert_eq!(next.stop(), None);
+        assert_ne!(fake.log(), log, "a new stream was started");
     }
 
-    /// A run refused after the trace opened drops it unstopped, and the stream must go with it
-    /// rather than outlive playpen holding the file open.
+    /// Two runs share one stream and each is handed its own denials only. A notice that messages
+    /// were lost is for both, whoever's they were.
     #[test]
-    fn a_dropped_trace_takes_its_stream_with_it() {
+    fn runs_sharing_a_stream_get_their_own_denials_and_both_the_loss() {
         let fake = Fake::new();
-        let tracing = fake.open(None);
-        let pid = tracing.stream.as_ref().expect("streaming").child.id() as libc::pid_t;
-        drop(tracing);
-        // SAFETY: signal 0 only asks whether the group exists.
-        assert_ne!(
-            unsafe { libc::killpg(pid, 0) },
-            0,
-            "the stream outlived its trace"
-        );
+        let other = RunId::allocate().expect("id");
+        let mut one = fake.open(None);
+        let log = fake.log();
+        let mut two = fake.open_run(&other, None);
+        assert_eq!(fake.log(), log, "one stream for both");
+        one.follow(0, SystemTime::now());
+        two.follow(0, SystemTime::now());
+        fake.deny("/one");
+        fake.deny_as(&other, "/two");
+        fake.show("=== Messages dropped during live streaming");
+        assert_eq!(one.stop(), None, "no trace was asked for");
+        assert_eq!(two.stop(), None, "no trace was asked for");
+        for (run, mine, theirs) in [(&fake.run, "/one", "/two"), (&other, "/two", "/one")] {
+            let recorded = fake.recorded_of(run);
+            assert!(
+                recorded.contains(&format!("file-read-data {mine}\n")),
+                "{recorded}"
+            );
+            assert!(!recorded.contains(theirs), "{recorded}");
+            assert!(recorded.contains("dropped"), "{recorded}");
+        }
+        assert!(unverified(&one).contains("dropped"));
+        assert!(unverified(&two).contains("dropped"));
+    }
+
+    /// The stream ends with the last run to leave and not with the first, and its log with it.
+    #[test]
+    fn the_stream_ends_after_the_last_run_leaves() {
+        let fake = Fake::new();
+        let other = RunId::allocate().expect("id");
+        let mut one = fake.open(None);
+        let log = fake.log();
+        let mut two = fake.open_run(&other, None);
+        one.follow(0, SystemTime::now());
+        two.follow(0, SystemTime::now());
+        assert_eq!(one.stop(), None);
+        // The grace is over well before this, and the second run is still being served.
+        std::thread::sleep(IDLE_GRACE + Duration::from_millis(500));
+        assert!(fake.socket().exists() && alive(log), "ended with the first");
+        fake.deny_as(&other, "/two");
+        assert_eq!(two.stop(), None);
+        assert_eq!(two.recording(), Some(RecordingState::Drained));
+        assert!(fake.recorded_of(&other).contains("file-read-data /two\n"));
+        eventually("the socket outlived the last run", || {
+            !fake.socket().exists()
+        });
+        eventually("the log outlived the last run", || !alive(log));
+    }
+
+    /// A path too long for a socket is said, rather than left to a connection that never comes.
+    #[test]
+    fn a_state_directory_too_deep_for_the_socket_is_said() {
+        let deep = Path::new("/").join("d".repeat(200));
+        let why = socket_path(&deep).expect_err("too long");
+        assert!(why.contains("too deep"), "{why}");
+    }
+
+    /// A connection that names no run, or only the prefix every run's tag begins with, is given
+    /// nothing: the second would be handed every run's denials.
+    #[test]
+    fn a_connection_that_names_no_run_is_closed() {
+        let fake = Fake::new();
+        let mut tracing = fake.open(None);
+        for tag in ["\n", "playpen-run-\n", "other\n"] {
+            let mut conn = UnixStream::connect(fake.socket()).expect("connected");
+            conn.write_all(tag.as_bytes()).expect("said");
+            let mut rest = String::new();
+            assert_eq!(conn.read_to_string(&mut rest).expect("closed"), 0);
+        }
+        assert_eq!(tracing.stop(), None);
     }
 }

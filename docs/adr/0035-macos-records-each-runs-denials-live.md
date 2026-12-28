@@ -3,8 +3,8 @@
 *Amends [ADR 0007](0007-playpen-owns-the-half-the-kernel-cannot-know.md) and
 [ADR 0024](0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md).*
 
-On macOS playpen no longer relies on the unified log keeping a **denial**. Every macOS run streams
-its own denials from `log stream` while it is live, into a **recording** beside its run record, and
+On macOS playpen no longer relies on the unified log keeping a **denial**. Every macOS run takes
+its own denials from a `log stream` while it is live, into a **recording** beside its run record, and
 `playpen explain --run` reads the recording. It prints the denials themselves, where it used to
 print a `log show` command.
 
@@ -55,12 +55,31 @@ would be missing for exactly the runs it is wanted for. The operator who does kn
   be trusted without looking, where Linux's could be certified only *a posteriori*. That was a claim
   about the persisted log and it is false. macOS still has no precondition an operator must meet,
   but its channel too is certified by observation, once per run at each end.
-- **Every macOS launch pays for the attach and the drain**: one `log stream`, and at least one
-  throwaway sandbox at each end. Where the log cannot be streamed, a launch waits up to the marks'
-  2 s budget before it goes on. This is the price of the first and last denials not being lost.
-- **The stream belongs to playpen's life, not to the terminal's.** It runs in a process group of its
-  own, so a `^C` meant for the agent does not end it. It is tethered to a pipe only playpen holds,
-  so a playpen that is killed or aborts does not leave it running.
+- **Every macOS launch pays for the attach and the drain**: a connection to the stream, and at
+  least one throwaway sandbox at each end. Where the log cannot be streamed, a launch waits up to
+  the marks' 2 s budget before it goes on. This is the price of the first and last denials not
+  being lost.
+- **One stream serves all of a user's runs, and a detached process owns it.** A `log stream` costs
+  about a tenth of a core under background log traffic whatever its predicate, so one per run cost
+  about two and a half cores for three agents
+  ([#221](https://github.com/firefly-engineering/playpen/issues/221)). The first run starts a
+  **streamer**, the playpen binary itself, detached and in a process group of its own, so that it
+  is no child of the supervisor and a `^C` meant for the agent does not end it. It runs the only
+  `log stream`, for every run's tag, and listens on a socket in the state directory. A run
+  connects, names its tag, and is handed the lines whose message ends with that tag, which the
+  agent cannot choose. A notice that messages were lost is handed to every run. Only one streamer
+  runs per state directory, by a lock it holds.
+- **The stream ends with the last run.** The streamer ends a few seconds after the last run has
+  left, and takes its `log` with it. The `log` is tethered to a pipe only the streamer holds, so a
+  streamer that is killed does not leave one running.
+- **A streamer that dies leaves every open run unverified.** Each run sees its connection end, and
+  its recording says the stream ended mid-run, as it did when a run's own `log` died. The runs are
+  not refused, and the recording is not repaired: the next run to start finds no streamer and
+  starts a new one. A run that connects as the streamer is ending joins once more rather than
+  report the recording unverified.
+- **The socket is under the state directory**, which is owner-only and beyond the reach of the
+  confined tree like the run record is. Its path is bounded by the platform's socket limit, and a
+  state directory too deep for it is said as the reason the recording is unverified.
 - **`denials` in `explain --run --json` is an array of lines on macOS**, and stays a command string
   on Linux, whose journal does keep the records.
 - **`bug.log.unpersisted` is retired** with the probe behind it
@@ -70,3 +89,10 @@ would be missing for exactly the runs it is wanted for. The operator who does kn
 - **The recording is evicted with its record** and lives in the same directory, so it is as
   unreachable from inside the boundary. It is not bounded in size: a run that is denied without end
   fills it, as it would fill a `--trace-denials` file.
+- **Four denials are never reported, and so never recorded**
+  ([#221](https://github.com/firefly-engineering/playpen/issues/221)): the write of
+  `/dev/dtracehelper`, the read of the logging runtime's filter, and the lookups of
+  `com.apple.diagnosticd` and `com.apple.logd`. Every process makes them as it starts, and a
+  stream costs by the event, so a run that starts many processes paid for them several times over.
+  They stay denied, with Seatbelt's `no-report`. The recording is complete for everything else,
+  and says nothing of these four ([spec §14.5](../spec.md#145---trace-denials)).
