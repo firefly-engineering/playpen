@@ -2505,31 +2505,13 @@ impl Drop for Running {
 
 /// Allocate a pseudo-terminal outside every boundary, and name its slave as the probe's operand.
 fn foreign_terminal() -> Result<(Running, String), String> {
-    use std::os::fd::FromRawFd;
-
-    let failed = |call: &str| format!("{call}: {}", std::io::Error::last_os_error());
-    // SAFETY: posix_openpt has no memory preconditions; the descriptor is owned by `master` below.
-    let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-    if fd < 0 {
-        return Err(failed("posix_openpt"));
-    }
-    // SAFETY: `fd` is a fresh descriptor nothing else owns.
-    let master = unsafe { File::from_raw_fd(fd) };
-    // SAFETY: `fd` is an open master; both calls only change its slave's state.
-    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
-        return Err(failed("grantpt"));
-    }
-    // SAFETY: ptsname returns null or a C string valid until the next call, copied out at once.
-    let name = unsafe { libc::ptsname(fd) };
-    if name.is_null() {
-        return Err(failed("ptsname"));
-    }
-    // SAFETY: non-null, so a NUL-terminated string.
-    let slave = unsafe { std::ffi::CStr::from_ptr(name) }
-        .to_str()
-        .map_err(|e| format!("ptsname: {e}"))?
-        .to_owned();
-    Ok((Running::Terminal { _master: master }, slave))
+    let (master, slave) = common::pty_master().map_err(|e| format!("pty: {e}"))?;
+    Ok((
+        Running::Terminal {
+            _master: File::from(master),
+        },
+        slave,
+    ))
 }
 
 /// Start `signalled` outside every boundary, and name it as the probe's operand.

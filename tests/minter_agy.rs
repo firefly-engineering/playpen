@@ -8,7 +8,6 @@
 mod common;
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,15 +66,13 @@ fn login(token: &str, expiry: &str) -> String {
 /// A fake `agy` in `dir`: it appends its argv to `agy-argv`, then does what `body` says.
 fn fake_agy(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("agy");
-    std::fs::write(
+    common::write_executable(
         &path,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}/agy-argv\n{body}\n",
             dir.display()
         ),
-    )
-    .expect("the fake is written");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     path
 }
 
@@ -396,7 +393,7 @@ fn a_missing_login_fails() {
 fn fake_security(dir: &Path) -> PathBuf {
     let path = dir.join("security");
     let cat = common::os_bin("cat");
-    std::fs::write(
+    common::write_executable(
         &path,
         format!(
             "#!/bin/sh\n\
@@ -405,9 +402,7 @@ fn fake_security(dir: &Path) -> PathBuf {
              {cat} \"$d/item\" 2>/dev/null || exit 44\n",
             dir.display()
         ),
-    )
-    .expect("the fake is written");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     path
 }
 

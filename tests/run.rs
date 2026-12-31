@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use common::{
-    DENIAL_ERRNOS, Fixture, PLAYPEN, PROBE, assert_refused, os_bin, probe_outside, verdict,
+    DENIAL_ERRNOS, Fixture, PLAYPEN, PROBE, assert_refused, copy_executable, os_bin, probe_outside,
+    verdict, write_executable,
 };
 
 fn assert_denied(v: &Value) {
@@ -178,7 +179,7 @@ fn execing_outside_the_root_and_the_floor_is_a_denial_never_enoent() {
     let fx = Fixture::new();
     let elsewhere = TempDir::new().expect("decoy dir");
     let copy = elsewhere.path().join("true");
-    std::fs::copy(os_bin("true"), &copy).expect("copy true");
+    copy_executable(os_bin("true"), &copy);
     let copy = copy.to_str().unwrap();
 
     assert_eq!(
@@ -193,7 +194,7 @@ fn execing_outside_the_root_and_the_floor_is_a_denial_never_enoent() {
 fn a_binary_inside_the_granted_root_execs() {
     let fx = Fixture::new();
     let copy = fx.root().join("true");
-    std::fs::copy(os_bin("true"), &copy).expect("copy true");
+    copy_executable(os_bin("true"), &copy);
 
     assert_eq!(
         fx.probe_inside(&["exec", copy.to_str().unwrap()])["ok"],
@@ -207,9 +208,7 @@ fn a_binary_inside_the_granted_root_execs() {
 fn a_script_in_the_granted_root_runs_under_an_interpreter_the_floor_holds() {
     let fx = Fixture::new();
     let script = fx.root().join("script");
-    std::fs::write(&script, format!("#!{}\nexit 0\n", os_bin("sh"))).expect("script");
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("chmod");
+    write_executable(&script, format!("#!{}\nexit 0\n", os_bin("sh")));
 
     assert_eq!(
         fx.probe_inside(&["exec", script.to_str().unwrap()])["ok"],
