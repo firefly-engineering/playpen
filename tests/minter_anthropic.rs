@@ -79,7 +79,7 @@ fn fake_security(dir: &Path) -> PathBuf {
     // `cat` by the path the floor holds it at: the minter runs with an empty environment, and the
     // default search path of `sh` does not hold it on every host (NixOS).
     let cat = common::os_bin("cat");
-    std::fs::write(
+    common::write_executable(
         &path,
         format!(
             "#!/bin/sh\n\
@@ -91,9 +91,7 @@ fn fake_security(dir: &Path) -> PathBuf {
              esac\n",
             dir.display()
         ),
-    )
-    .expect("the fake is written");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     path
 }
 

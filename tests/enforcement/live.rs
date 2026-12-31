@@ -434,15 +434,13 @@ struct Wrapper {
 
 /// Write the recipe's wrapper, executable, and link `agy` beside it to `binary`.
 fn wrap(text: &str, binary: &Path) -> Result<Wrapper, String> {
-    use std::os::unix::fs::PermissionsExt;
     let made = TempDir::new().map_err(|e| format!("a directory for the wrapper: {e}"))?;
     let dir = made
         .path()
         .canonicalize()
         .map_err(|e| format!("resolve the wrapper's directory: {e}"))?;
     let script = dir.join("agy-phantom");
-    std::fs::write(&script, text)
-        .and_then(|()| std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)))
+    common::try_write_executable(&script, text)
         .and_then(|()| std::os::unix::fs::symlink(binary, dir.join("agy")))
         .map_err(|e| format!("{}: {e}", script.display()))?;
     Ok(Wrapper {

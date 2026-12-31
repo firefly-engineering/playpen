@@ -8,7 +8,7 @@ mod common;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use common::{DENIAL_ERRNOS, Fixture, assert_refused, os_bin, probe_outside};
+use common::{DENIAL_ERRNOS, Fixture, assert_refused, copy_executable, os_bin, probe_outside};
 
 fn assert_denied(v: &Value) {
     assert_eq!(v["ok"], false, "{v}");
@@ -20,7 +20,7 @@ fn assert_denied(v: &Value) {
 /// A copy of `true` in `dir`, runnable outside.
 fn runnable(dir: &std::path::Path) -> String {
     let copy = dir.join("true");
-    std::fs::copy(os_bin("true"), &copy).expect("copy true");
+    copy_executable(os_bin("true"), &copy);
     let copy = copy.to_str().expect("a UTF-8 path").to_owned();
     assert_eq!(
         probe_outside(&["exec", &copy])["ok"],
