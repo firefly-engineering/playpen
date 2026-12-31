@@ -230,7 +230,9 @@ boundary — in the **supervisor**, not as a separate process — and reached ov
 `127.0.0.1` on an OS-assigned port before the confined child is forked. Exists iff a credential
 route resolves. Every client is pointed at it; it terminates TLS only for routed hosts, under an
 ephemeral per-session CA that never touches disk, and passes everything else through as an opaque
-tunnel with no check. It is never the only way out: playpen confines no network.
+tunnel with no check. It is never the only way out: playpen confines no network. In a **container
+boundary** it is: there it always exists, listens on the run's own network, and opens only what the
+profile's egress holds.
 
 ## Credential confinement
 
@@ -680,9 +682,29 @@ to itself and `exec`s. The **proxy** is hosted in it rather than detached, so th
 outlive the run either: killing the supervisor removes the credentials from the host and leaves the
 agent, if it survives, with no credentials at all.
 
+## Container boundary
+
+A **boundary** that is a Docker container the **supervisor** starts, rather than the kernel
+mechanism applied to a forked child ([ADR 0036](docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)).
+The supervisor keeps the credentials and the **proxy**, which is the container's only way out.
+The filesystem and process boundary is Docker's: playpen states it and does not claim it.
+_Avoid_: container mode, sandbox container
+
+## Traffic confinement
+
+The claim, made only for a **container boundary** whose egress is an allow-list, that the agent
+reaches no destination but the listed ones and those of its **credential routes**.
+
+## Reaper
+
+The process that removes a container run's container and network, whether the **supervisor** ends
+the run or dies. Forked before either exists and before anything is minted, so it holds no secret.
+
 ## Retired terms
 
 - **Egress setting**, **traffic confinement**, **allow-list fragment**, **host entry** — retired by
   [#35](https://github.com/firefly-engineering/playpen/issues/35): playpen claims nothing about
   what the agent may reach on the network, so the vocabulary for an egress allow-list names nothing.
-  The environment's fragments survive as **environment fragment**.
+  The environment's fragments survive as **environment fragment**. **Traffic confinement** and the
+  egress setting are back for a **container boundary** alone
+  ([ADR 0036](docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)).

@@ -253,6 +253,14 @@ impl Layout {
             .collect()
     }
 
+    /// Each share entry's path as it is linked to from the agent state directory, before links in it
+    /// are followed, with where the entry was written.
+    pub fn share_sources(&self) -> Vec<(PathBuf, String)> {
+        self.shared()
+            .filter_map(|share| Some((share.source?, share.from)))
+            .collect()
+    }
+
     /// The grants the share list adds ([spec §5.6]): each named entry at its real path, read-only,
     /// so it is readable inside and never writable. A source that is missing — or a name that
     /// names nothing in the kind's agent home — refuses, because a share list that silently shared

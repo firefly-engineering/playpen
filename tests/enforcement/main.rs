@@ -10,6 +10,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod container;
 mod live;
 mod row;
 mod rows;

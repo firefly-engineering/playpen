@@ -77,6 +77,10 @@ registry! {
     FloorSelfTest => "refusal.floor.self-test",
     BudgetExceeded => "refusal.budget.exceeded",
     TargetExec => "refusal.target.exec",
+    // The container boundary
+    ContainerUnavailable => "refusal.container.unavailable",
+    ContainerSetup => "refusal.container.setup",
+    ContainerDaemonReachable => "refusal.container.daemon-reachable",
     // Credentials and proxy
     MinterFailed => "refusal.minter.failed",
     MinterMalformed => "refusal.minter.malformed",
@@ -92,6 +96,7 @@ registry! {
     TraceChannelLossy => "refusal.trace.channel-lossy",
     // Broker
     BrokerEndpointDenied => "broker.endpoint.denied",
+    BrokerEgressDenied => "broker.egress.denied",
     // Faults. Not outcomes a caller can provoke or should handle: each one says playpen is
     // broken, and the run ends by `SIGABRT` rather than with a status ([ADR 0024]). A separate
     // prefix, so `R-code-coverage` — which must fail on any `refusal.*` code no suite row

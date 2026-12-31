@@ -62,15 +62,28 @@ impl Fault {
     /// Everything [`Fault::abort`] does that a caller can observe happens here, so a test can
     /// assert the line, the kill and the record without dying.
     fn declare(&self, run: &RunId, agent: libc::pid_t, record: impl FnOnce(&Fault)) {
-        let line = format!("{}\n", self.line(run));
-        // Nothing useful can be done if stderr itself is gone.
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        self.state(run);
         // A supervisor that cannot learn the agent's status has lost supervision entirely, and
         // leaving the agent alive reparents a confined process to init, still holding the
         // terminal. `SIGKILL`, because there is nobody left to climb the usual ladder.
         // SAFETY: kill has no memory preconditions.
         unsafe { libc::kill(agent, libc::SIGKILL) };
         record(self);
+    }
+
+    /// Write the line this fault puts on stderr.
+    fn state(&self, run: &RunId) {
+        let line = format!("{}\n", self.line(run));
+        // Nothing useful can be done if stderr itself is gone.
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+
+    /// [`Fault::abort`] for an agent that is no process of this supervisor's: the one in a
+    /// container, which the reaper ends when this process dies ([`crate::container::Reaper`]).
+    pub fn abort_container(&self, run: &RunId, record: impl FnOnce(&Fault)) -> ! {
+        self.state(run);
+        record(self);
+        raise_sigabrt()
     }
 
     /// Declare the fault, then die by `SIGABRT`.

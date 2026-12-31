@@ -13,6 +13,10 @@
 //! host with no route gets an **opaque `CONNECT`, with no check** — playpen confines no network
 //! traffic ([spec §6.1]), and a tunnel it cannot read is a tunnel it does not look at.
 //!
+//! **A container run is the exception to each of these** ([ADR 0036]): there the proxy always
+//! exists, listens on the gateway of the run's own network, is the one way out, and opens only what
+//! [`Reach`] holds.
+//!
 //! **A dead proxy tears the run down.** Every client points at it, so a proxy that stopped serving
 //! would leave the agent making requests that fail in ways it cannot interpret; a loud end beats
 //! credentials lapsing silently. A panic in any proxy thread is caught here and routed into
@@ -22,12 +26,15 @@
 //! [spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined
 //! [spec §4.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#42-launch-sequence
 //! [ADR 0013]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0013-the-proxy-is-the-supervisors-and-the-two-confinements-are-independent.md
+//! [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,9 +49,12 @@ use zeroize::Zeroizing;
 use crate::code::Code;
 use crate::environment::Value;
 use crate::manifest::DENIED_HEADER;
+use crate::policy::{Destination, HTTPS};
 use crate::refusal::Refusal;
 
-/// The one interface the proxy ever binds. Loopback is open because nothing is closed
+/// The one interface the proxy binds for a run under the kernel mechanism. A container run's binds
+/// its own network's gateway instead ([`bind_for_container`]). Loopback is open because nothing is
+/// closed
 /// ([spec §6.1]), and a proxy on a wider interface would be a credential oracle for the host's
 /// whole network.
 ///
@@ -782,6 +792,47 @@ pub struct Broker {
     phantom: Phantom,
     routes: Vec<Route>,
     upstream: Arc<rustls::ClientConfig>,
+    reach: Reach,
+}
+
+/// What the broker opens a connection to ([ADR 0036]).
+///
+/// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// Anywhere, with no check: a client under the kernel mechanism could dial it itself.
+    Anywhere,
+    /// Anywhere but this host. A container has no way to the host's loopback, nor to a cloud
+    /// metadata endpoint, and the broker dials from where both are reachable, so it must not lend
+    /// the container its own position.
+    ButThisHost,
+    /// These destinations, and each routed host on 443.
+    Only(Vec<Destination>),
+}
+
+/// Why the broker opened no connection.
+enum Undialled {
+    /// [`Reach`] does not hold the destination.
+    Denied,
+    /// The destination could not be reached.
+    Failed,
+}
+
+/// The one address a cloud's metadata endpoint answers at that is not link-local: AWS's, over IPv6.
+const METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+
+/// Whether `ip` is this host, or an address where a cloud metadata endpoint answers for it, which
+/// is a link-local one or [`METADATA`]. An address a socket can be bound to is one of the host's own, whichever interface
+/// holds it.
+fn is_this_host(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let named = match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_unspecified() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_unicast_link_local() || ip == METADATA
+        }
+    };
+    named || UdpSocket::bind((ip, 0)).is_ok()
 }
 
 impl Broker {
@@ -832,7 +883,54 @@ impl Broker {
             phantom,
             routes,
             upstream: Arc::new(upstream),
+            reach: Reach::Anywhere,
         })
+    }
+
+    /// This broker, dialling only what `reach` holds.
+    #[must_use]
+    pub fn reaching(mut self, reach: Reach) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    /// Whether `target`, a `host:port`, is one the broker may dial, as far as its name says.
+    fn permits(&self, target: &str) -> bool {
+        let Reach::Only(allowed) = &self.reach else {
+            return true;
+        };
+        let Some((host, port)) = target
+            .rsplit_once(':')
+            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        else {
+            return false;
+        };
+        allowed
+            .iter()
+            .any(|to| to.port == port && to.host.eq_ignore_ascii_case(host))
+            || (port == HTTPS && self.routed(host))
+    }
+
+    /// Open a connection to `target`, whose name [`Broker::permits`]. A host the operator wrote,
+    /// on the allow-list or a route, is dialled wherever it resolves.
+    fn dial(&self, target: &str) -> Result<TcpStream, Undialled> {
+        if self.reach != Reach::ButThisHost || self.routed(authority_host(target)) {
+            return TcpStream::connect(target).map_err(|_| Undialled::Failed);
+        }
+        let resolved: Vec<SocketAddr> = target
+            .to_socket_addrs()
+            .map_err(|_| Undialled::Failed)?
+            .collect();
+        let elsewhere: Vec<SocketAddr> = resolved
+            .iter()
+            .copied()
+            .filter(|addr| !is_this_host(addr.ip()))
+            .collect();
+        if elsewhere.is_empty() && !resolved.is_empty() {
+            return Err(Undialled::Denied);
+        }
+        // The addresses judged are the ones dialled: resolving again could answer otherwise.
+        TcpStream::connect(elsewhere.as_slice()).map_err(|_| Undialled::Failed)
     }
 
     /// Whether any route names `host`. TLS is terminated **only** for a routed host: you cannot
@@ -872,6 +970,46 @@ fn provider() -> rustls::crypto::CryptoProvider {
 pub struct Bound {
     listener: TcpListener,
     addr: SocketAddr,
+    clients: Clients,
+}
+
+/// Whose connections the proxy serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clients {
+    /// Whoever reaches the listener, which on loopback is this host.
+    Any,
+    /// The containers of one network. The gateway's address is the host's, so every process on the
+    /// host and every container on another bridge can reach it too, and none of those is this run.
+    Network(Subnet),
+}
+
+impl Clients {
+    fn admit(self, peer: IpAddr) -> bool {
+        match self {
+            Clients::Any => true,
+            Clients::Network(subnet) => {
+                matches!(peer.to_canonical(), IpAddr::V4(peer) if subnet.holds_container(peer))
+            }
+        }
+    }
+}
+
+/// The addresses of a run's container network, and the one the host holds in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subnet {
+    pub base: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+impl Subnet {
+    /// Whether `ip` is in this network and is not the host's own end of it.
+    fn holds_container(self, ip: Ipv4Addr) -> bool {
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix.min(32)))
+            .unwrap_or(0);
+        ip != self.gateway && ip.to_bits() & mask == self.base.to_bits() & mask
+    }
 }
 
 /// Bind the proxy's listener on loopback, at a port the kernel picks ([spec §6.2]). A failure is
@@ -880,11 +1018,20 @@ pub struct Bound {
 ///
 /// [spec §6.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#62-the-broker
 pub fn bind() -> Result<Bound, Refusal> {
-    bind_on(INTERFACE)
+    bind_on(INTERFACE, Clients::Any)
+}
+
+/// Bind the proxy's listener for a container run ([ADR 0036]): on the gateway of the run's own
+/// network, which is the one address of the host's that a container on it is meant to use, and
+/// serving that network alone.
+///
+/// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+pub fn bind_for_container(network: Subnet) -> Result<Bound, Refusal> {
+    bind_on(network.gateway, Clients::Network(network))
 }
 
 /// [`bind`], on `interface`.
-fn bind_on(interface: Ipv4Addr) -> Result<Bound, Refusal> {
+fn bind_on(interface: Ipv4Addr, clients: Clients) -> Result<Bound, Refusal> {
     let bind_failed = |what: &str, e: std::io::Error| {
         Refusal::new(
             Code::ProxyBind,
@@ -895,7 +1042,11 @@ fn bind_on(interface: Ipv4Addr) -> Result<Bound, Refusal> {
     let addr = listener
         .local_addr()
         .map_err(|e| bind_failed("read back the address it bound", e))?;
-    Ok(Bound { listener, addr })
+    Ok(Bound {
+        listener,
+        addr,
+        clients,
+    })
 }
 
 impl Bound {
@@ -923,7 +1074,9 @@ impl Bound {
             Ok(held) => {
                 let served = std::thread::Builder::new()
                     .name("playpen-broker".into())
-                    .spawn(move || accept_loop(self.listener, &broker, &accepting, child))
+                    .spawn(move || {
+                        accept_loop(self.listener, self.clients, &broker, &accepting, child)
+                    })
                     .ok();
                 (Some(held), served)
             }
@@ -987,15 +1140,20 @@ impl Drop for Serving {
 /// client is pointed here and a silent end is the one failure the agent cannot interpret.
 fn accept_loop(
     listener: TcpListener,
+    clients: Clients,
     broker: &Arc<Broker>,
     stopping: &AtomicBool,
     child: libc::pid_t,
 ) {
     loop {
         match listener.accept() {
-            Ok((client, _)) => {
+            Ok((client, peer)) => {
                 if stopping.load(Ordering::SeqCst) {
                     return;
+                }
+                // Closed unanswered: a stranger learns nothing about what listens here.
+                if !clients.admit(peer.ip()) {
+                    continue;
                 }
                 // One thread per connection, detached: a connection that outlives its usefulness
                 // is bounded by `IDLE` rather than by anything this loop does.
@@ -1045,16 +1203,19 @@ fn serve_connection(mut client: TcpStream, broker: &Broker) {
         return;
     };
     match connect_target(&head) {
+        Some(target) if !broker.permits(&target) => {
+            let _ = client.write_all(egress_denial(authority_host(&target)).as_bytes());
+        }
         // TLS is terminated only for a routed host; every other host gets an opaque tunnel, with
         // no check. playpen confines no network traffic, and a host with no credential route has
         // nothing for the broker to do.
         Some(target) if broker.routed(authority_host(&target)) => {
             intercept(client, &target, broker)
         }
-        Some(target) => tunnel(client, &target),
+        Some(target) => tunnel(client, &target, broker),
         // Only `HTTPS_PROXY` points here, so everything that arrives is a `CONNECT`. Anything else
-        // is answered rather than dropped, and carries no `broker.*` code: the one denial the
-        // broker makes is an endpoint rule's, and this is not one.
+        // is answered rather than dropped, and carries no `broker.*` code: the
+        // broker denies an endpoint or a destination, and this names neither.
         None => {
             let _ = client.write_all(
                 b"HTTP/1.1 501 Not Implemented\r\n\
@@ -1108,15 +1269,16 @@ fn connect_target(head: &[u8]) -> Option<String> {
 
 /// Open a tunnel to `target` and copy bytes both ways until either end closes ([spec §6.2]):
 /// opaque, with no check, and nothing of it read.
-fn tunnel(mut client: TcpStream, target: &str) {
-    let upstream = TcpStream::connect(target);
-    let Ok(upstream) = upstream else {
+fn tunnel(mut client: TcpStream, target: &str, broker: &Broker) {
+    let upstream = match broker.dial(target) {
+        Ok(upstream) => upstream,
+        Err(Undialled::Denied) => {
+            let _ = client.write_all(egress_denial(authority_host(target)).as_bytes());
+            return;
+        }
         // A destination playpen could not reach is an upstream failure, which is `502` and carries
         // no code ([spec §6.4]).
-        let _ = client.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        );
-        return;
+        Err(Undialled::Failed) => return bad_gateway(&mut client),
     };
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1238,7 +1400,7 @@ fn intercept(mut client: TcpStream, target: &str, broker: &Broker) {
         );
         return;
     };
-    let upstream = TcpStream::connect(target).ok().and_then(|socket| {
+    let upstream = broker.dial(target).ok().and_then(|socket| {
         let session =
             rustls::ClientConnection::new(Arc::clone(&broker.upstream), server_name).ok()?;
         Some(rustls::StreamOwned::new(session, socket))
@@ -1588,7 +1750,7 @@ fn basic_carrying<'v>(value: &'v [u8], phantom: &str) -> Option<(&'v str, String
     decoded.contains(phantom).then_some((scheme, decoded))
 }
 
-/// The one denial the broker makes ([spec §6.4]): `403`, the destination in `X-Playpen-Denied`,
+/// The denial of a request no endpoint rule allows ([spec §6.4]): `403`, the destination in `X-Playpen-Denied`,
 /// and a body that **names playpen, the code and the destination**.
 ///
 /// The proxy *answers* rather than dropping the connection, because Bun's `fetch` — which both
@@ -1604,6 +1766,31 @@ fn basic_carrying<'v>(value: &'v [u8], phantom: &str) -> Option<(&'v str, String
 ///
 /// [spec §6.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#64-broker-denial
 fn denial(host: &str) -> String {
+    forbidden(host, Code::BrokerEndpointDenied, |named| {
+        format!(
+            "No endpoint rule on the credential route for {named} allows it, so playpen sent \
+             nothing to {named}. The endpoint rule sets this run's routes carry are stated in the \
+             manifest named by $PLAYPEN_MANIFEST.\n"
+        )
+    })
+}
+
+/// The answer to a container's `CONNECT` to a destination [`Reach`] does not hold: the shape of
+/// [`denial`], under a code of its own ([spec §6.4]).
+///
+/// [spec §6.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#64-broker-denial
+fn egress_denial(host: &str) -> String {
+    forbidden(host, Code::BrokerEgressDenied, |named| {
+        format!(
+            "{named} is not a destination this run's container may reach, so playpen sent nothing \
+             to it. What the container may reach is stated in the manifest named by \
+             $PLAYPEN_MANIFEST.\n"
+        )
+    })
+}
+
+/// A `403` that names playpen, `code` and `host`, with `why` for its prose.
+fn forbidden(host: &str, code: Code, why: impl FnOnce(&str) -> String) -> String {
     // Graphic ASCII only, and no `:`, so nothing here can end the header line it is written into
     // or start another.
     let named = if host.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
@@ -1611,12 +1798,9 @@ fn denial(host: &str) -> String {
     } else {
         "a destination whose name is unprintable"
     };
-    let code = Code::BrokerEndpointDenied.as_str();
     let body = format!(
-        "playpen's broker refused this request: {code}\n\
-         No endpoint rule on the credential route for {named} allows it, so playpen sent nothing \
-         to {named}. The endpoint rule sets this run's routes carry are stated in the manifest \
-         named by $PLAYPEN_MANIFEST.\n"
+        "playpen's broker refused this request: {code}\n{}",
+        why(named)
     );
     format!(
         "HTTP/1.1 403 Forbidden\r\n\
@@ -3302,11 +3486,127 @@ mod tests {
     #[test]
     fn a_listener_that_cannot_bind_is_refused() {
         let nowhere = Ipv4Addr::new(192, 0, 2, 1);
-        let refusal = bind_on(nowhere)
+        let refusal = bind_on(nowhere, Clients::Any)
             .err()
             .expect("bound an address no host holds");
         assert_eq!(refusal.code, Code::ProxyBind);
         assert!(refusal.message().contains("192.0.2.1"), "{refusal}");
+    }
+
+    /// What a broker that reaches `reach` answers to a `CONNECT` for `target`.
+    fn answered(reach: Reach, routes: Vec<Route>, target: &str) -> String {
+        let broker = Arc::into_inner(brokering(routes))
+            .expect("the only handle")
+            .reaching(reach);
+        let bound = bind().expect("bound");
+        let addr = bound.addr();
+        let mut serving = bound.serve(Arc::new(broker), 0);
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .expect("send");
+        let mut answer = [0; 512];
+        let read = client.read(&mut answer).expect("an answer");
+        serving.stop();
+        String::from_utf8_lossy(&answer[..read]).into_owned()
+    }
+
+    fn only(hosts: &[&str]) -> Reach {
+        Reach::Only(
+            hosts
+                .iter()
+                .map(|&host| Destination::try_from(host.to_owned()).expect("a destination"))
+                .collect(),
+        )
+    }
+
+    fn denies_egress(answer: &str) -> bool {
+        answer.starts_with("HTTP/1.1 403 ")
+            && answer.contains(DENIED_HEADER)
+            && answer.contains(Code::BrokerEgressDenied.as_str())
+    }
+
+    #[test]
+    fn an_allow_list_opens_its_own_destinations_and_no_other() {
+        let listener = TcpListener::bind((INTERFACE, 0)).expect("a destination");
+        let port = listener.local_addr().expect("addr").port();
+        let listed = only(&[&format!("LOCALHOST:{port}")]);
+        let to = |host: &str| answered(listed.clone(), Vec::new(), &format!("{host}:{port}"));
+        assert!(to("localhost").starts_with("HTTP/1.1 200 "));
+        // The same listener, by a name that is not on the list.
+        let refused = to("127.0.0.1");
+        assert!(denies_egress(&refused), "{refused}");
+        // A host is listed at a port, which is 443 where none is written.
+        let elsewhere = answered(
+            only(&["localhost"]),
+            Vec::new(),
+            &format!("localhost:{port}"),
+        );
+        assert!(denies_egress(&elsewhere), "{elsewhere}");
+    }
+
+    #[test]
+    fn a_routed_host_needs_no_place_on_the_allow_list() {
+        let broker = Arc::into_inner(brokering(vec![unrestricted("/", "s")]))
+            .expect("the only handle")
+            .reaching(only(&[]));
+        assert!(broker.permits("localhost:443"));
+        assert!(!broker.permits("localhost:22"));
+        assert!(!broker.permits("elsewhere.example:443"));
+    }
+
+    /// A container cannot dial the host's loopback, so the proxy does not do it on its behalf,
+    /// under any spelling.
+    #[test]
+    fn an_open_container_is_not_lent_the_hosts_own_position() {
+        let listener = TcpListener::bind((INTERFACE, 0)).expect("a destination");
+        let port = listener.local_addr().expect("addr").port();
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "0.0.0.0",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let answer = answered(Reach::ButThisHost, Vec::new(), &format!("{host}:{port}"));
+            assert!(denies_egress(&answer), "{host}: {answer}");
+        }
+        for metadata in ["169.254.169.254", "fd00:ec2::254"] {
+            assert!(is_this_host(metadata.parse().expect("an address")));
+        }
+        // TEST-NET-1 (RFC 5737), which no host holds.
+        assert!(!is_this_host("192.0.2.1".parse().expect("an address")));
+    }
+
+    #[test]
+    fn only_a_container_of_the_runs_own_network_is_answered() {
+        let subnet = Subnet {
+            base: Ipv4Addr::new(172, 20, 0, 0),
+            prefix: 16,
+            gateway: Ipv4Addr::new(172, 20, 0, 1),
+        };
+        let admits = |peer: &str| Clients::Network(subnet).admit(peer.parse().expect("a peer"));
+        assert!(admits("172.20.0.2"));
+        assert!(admits("::ffff:172.20.0.2"));
+        // The host itself, a container of another network, and another machine.
+        for stranger in ["172.20.0.1", "172.21.0.2", "192.168.1.7", "::1"] {
+            assert!(!admits(stranger), "{stranger}");
+        }
+        // Here the test is the gateway, so it is turned away with nothing said.
+        let own = Subnet {
+            base: Ipv4Addr::new(127, 0, 0, 0),
+            prefix: 8,
+            gateway: INTERFACE,
+        };
+        let bound = bind_for_container(own).expect("bound");
+        let addr = bound.addr();
+        let mut serving = bound.serve(tunnelling(), 0);
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let mut answer = Vec::new();
+        let _ = client.write_all(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n");
+        let _ = client.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{answer:?}");
+        serving.stop();
     }
 
     /// A `CONNECT` names its authority, and nothing else here is one.
@@ -3456,7 +3756,13 @@ mod tests {
         // Linux.
         let listener = TcpListener::bind((INTERFACE, 0)).expect("bound");
         listener.set_nonblocking(true).expect("non-blocking");
-        accept_loop(listener, &tunnelling(), &AtomicBool::new(false), pid);
+        accept_loop(
+            listener,
+            Clients::Any,
+            &tunnelling(),
+            &AtomicBool::new(false),
+            pid,
+        );
         let status = child.wait().expect("reaped");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),

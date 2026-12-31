@@ -37,18 +37,25 @@ pub fn check(
         .into_iter()
         .filter_map(|(what, path)| path.map(|path| (what, path)))
     {
-        for entry in entries(what, path)? {
-            if let Some(from) = writable_by(caps, &entry) {
-                return Err(Refusal::new(
-                    Code::IntegrityWritable,
-                    format!(
-                        "{what} {} is writable from inside the boundary through {} ({from}), \
-                         and runs unconfined on the next launch",
-                        path.display(),
-                        entry.path.display(),
-                    ),
-                ));
-            }
+        unwritable(caps, what, path)?;
+    }
+    Ok(())
+}
+
+/// Refuse if `caps` lets the confined tree write `path`, which is `what` and runs unconfined on
+/// the next launch.
+pub fn unwritable(caps: &CapabilitySet, what: &str, path: &Path) -> Result<(), Refusal> {
+    for entry in entries(what, path)? {
+        if let Some(from) = writable_by(caps, &entry) {
+            return Err(Refusal::new(
+                Code::IntegrityWritable,
+                format!(
+                    "{what} {} is writable from inside the boundary through {} ({from}), \
+                     and runs unconfined on the next launch",
+                    path.display(),
+                    entry.path.display(),
+                ),
+            ));
         }
     }
     Ok(())

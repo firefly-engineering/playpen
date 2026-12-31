@@ -19,6 +19,17 @@ except through the proxy.
 The enforcement is the kernel's: Seatbelt on macOS, Landlock on Linux. If a capability playpen
 needs is missing, it refuses to launch. It never downgrades silently.
 
+On Linux, a profile can instead run its agent [in a Docker container](#in-a-container). What
+playpen claims differs:
+
+| | Kernel mechanism (macOS, Linux) | Container (Linux, rootful Docker) |
+|---|---|---|
+| Credentials: no real secret inside | claimed | claimed |
+| Traffic: only listed hosts are reachable | not claimed: any host is | claimed with an `allowlist`; not with `open` |
+| Filesystem: only what is declared is reachable | claimed | Docker's: the image and the mounts |
+| Processes: nothing outside can be signalled | claimed | Docker's: the container's namespaces |
+| If playpen is killed | the agent dies too on Linux, not on macOS | its container and network are removed |
+
 ## Install
 
 Nix (a home-manager, NixOS or nix-darwin module that also writes the policy) or Homebrew (this
@@ -60,6 +71,25 @@ working directory, so tools that start agents need no integration.
 - Credential routes and minters: [spec §7](docs/spec.md#7-enforcement-surface-credentials).
   Shipped endpoint rule sets are in [`endpoints/`](endpoints/).
 - Why a run was refused or a path denied: [spec §14](docs/spec.md#14-diagnostics).
+
+### In a container
+
+```yaml
+profiles:
+  work:
+    workspaces: [playpen]
+    toolchain: []
+    container:
+      image: my-agent:latest            # already on this host: playpen builds and pulls nothing
+      egress: { allowlist: [registry.npmjs.org] }   # or `open`
+      mounts:
+        - { source: /home/op/.npm, target: /cache, mode: readwrite }
+```
+
+The proxy is the container's only way off the host, whichever `egress` says. A service the host
+runs on every interface is still reachable, as is any unix socket under a path you mount. Credentialed hosts need no
+place on the list. The workspace's roots are mounted at their own paths, and nothing else of the
+host is unless you mount it. See [spec §21](docs/spec.md#21-the-container-boundary).
 
 ## What it does not claim
 

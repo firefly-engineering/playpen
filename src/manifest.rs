@@ -117,27 +117,35 @@ pub enum Forge {
     Repos(Vec<String>),
 }
 
-/// What the agent can know about the network ([spec §6.1], [spec §13.2]). There is no egress
-/// setting and no host list to state, so what is stated is the one consequence that matters: the
-/// proxy is not the only way out, and a routed destination is authenticated *only* for requests
-/// sent through it.
+/// What the agent can know about the network ([spec §6.1], [spec §13.2]). Under the kernel
+/// mechanism the one consequence that matters is that the proxy is not the only way out, and a
+/// routed destination is authenticated *only* for requests sent through it. In a container the
+/// proxy is the only way out, so what it opens is stated too.
 ///
 /// [spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined
 /// [spec §13.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#132-content
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Network {
     pub egress: Egress,
+    /// The destinations an allow-list holds, each `host:port`. The host of every route is
+    /// reachable too. Empty for every other egress.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
     /// Credential routes, each with its destination and delivery variable. Empty where the
-    /// profile resolves none, and then there is no proxy at all.
+    /// profile resolves none, and then a proxy runs only for a container.
     pub routes: Vec<Route>,
 }
 
-/// playpen confines no network traffic: the one mode there is.
+/// What the agent's traffic can reach, and by what means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Egress {
     /// Every destination is reachable, by any means, proxy or not.
     Unconfined,
+    /// Any destination but the host the container runs on, and only through the proxy.
+    ProxyOnly,
+    /// The listed hosts and the routed ones, and only through the proxy.
+    Allowlist,
 }
 
 /// One credential route, as the agent is told it: where it goes and which variable carries the
@@ -184,18 +192,23 @@ pub struct Failure {
     ///
     /// [spec §13.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#132-content
     pub denial_errnos: Vec<String>,
-    /// `ENOENT` means absent, and is never a denial.
+    /// `ENOENT` means absent, and is never a denial. False in a container, where a host path that
+    /// is not mounted is absent too.
     pub enoent_means_absent: bool,
     /// The broker's refusal vocabulary, stated **only where a denial can fire**: where some route
     /// carries an endpoint rule set. `null` everywhere else, because a vocabulary for a denial
     /// that cannot happen is noise the agent would reason from.
     pub broker_denial: Option<BrokerDenial>,
+    /// The proxy's refusal to open a destination, stated only in a container, the one place it can
+    /// fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_denial: Option<BrokerDenial>,
     /// The boundary is fixed for the whole session: nothing the agent does widens it, and a retry
     /// after a denial gets the same denial.
     pub boundary_fixed_for_the_session: bool,
 }
 
-/// The shape of the one denial the broker makes ([spec §6.4]).
+/// The shape of a denial the broker makes ([spec §6.4]).
 ///
 /// [spec §6.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#64-broker-denial
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -203,6 +216,16 @@ pub struct BrokerDenial {
     pub status: u16,
     pub header: String,
     pub code: String,
+}
+
+impl BrokerDenial {
+    fn of(code: Code) -> Self {
+        Self {
+            status: 403,
+            header: DENIED_HEADER.into(),
+            code: code.as_str().into(),
+        }
+    }
 }
 
 /// The errno names a denial arrives as on this platform ([spec §15.2]). `ENOENT` is never one.
@@ -213,6 +236,10 @@ pub const DENIAL_ERRNOS: &[&str] = &["EPERM"];
 /// On Linux, `ENOSYS` besides, which is what a dead user-notify supervisor leaves behind.
 #[cfg(target_os = "linux")]
 pub const DENIAL_ERRNOS: &[&str] = &["EACCES", "EXDEV", "EPERM", "ENOSYS"];
+
+/// The errno names a denial arrives as in a container: a file's own permissions, a withheld
+/// privilege, and a read-only mount.
+pub const CONTAINER_DENIAL_ERRNOS: &[&str] = &["EACCES", "EPERM", "EROFS"];
 
 /// The header a broker denial carries ([spec §6.4]). Named here, where the manifest states it,
 /// and read by the proxy that writes it, so the two cannot disagree about what the agent is
@@ -298,19 +325,34 @@ impl Manifest {
         // Stated **only where a denial can fire**: a vocabulary for a denial that cannot happen
         // is noise the agent would reason from ([spec §13.2]).
         let restricted = routes.iter().any(|route| !route.endpoints.is_empty());
+        let container = selected.container.as_ref();
+        let (egress, hosts) = match container.map(|container| &container.egress) {
+            None => (Egress::Unconfined, Vec::new()),
+            Some(policy::Egress::Open) => (Egress::ProxyOnly, Vec::new()),
+            Some(policy::Egress::Allowlist(hosts)) => (
+                Egress::Allowlist,
+                hosts.iter().map(ToString::to_string).collect(),
+            ),
+        };
+        let errnos = match container {
+            Some(_) => CONTAINER_DENIAL_ERRNOS,
+            None => DENIAL_ERRNOS,
+        };
         let manifest = Self {
             manifest_version: VERSION,
             workspaces,
             agent_state: agent_state.to_owned(),
             run_scratch: layout.scratch(),
             network: Network {
-                egress: Egress::Unconfined,
+                egress,
+                hosts,
                 routes,
             },
             failure: Failure {
-                denial_errnos: DENIAL_ERRNOS.iter().map(|&e| e.to_owned()).collect(),
-                enoent_means_absent: true,
+                denial_errnos: errnos.iter().map(|&e| e.to_owned()).collect(),
+                enoent_means_absent: container.is_none(),
                 broker_denial: None,
+                egress_denial: container.map(|_| BrokerDenial::of(Code::BrokerEgressDenied)),
                 boundary_fixed_for_the_session: true,
             },
         };
@@ -324,11 +366,7 @@ impl Manifest {
     /// therefore fire.
     #[must_use]
     pub fn with_broker_denial(mut self) -> Self {
-        self.failure.broker_denial = Some(BrokerDenial {
-            status: 403,
-            header: DENIED_HEADER.into(),
-            code: Code::BrokerEndpointDenied.as_str().into(),
-        });
+        self.failure.broker_denial = Some(BrokerDenial::of(Code::BrokerEndpointDenied));
         self
     }
 

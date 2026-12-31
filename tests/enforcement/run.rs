@@ -34,10 +34,10 @@ use tempfile::{NamedTempFile, TempDir};
 use crate::common::{self, PROBE};
 use crate::row::{
     Action, Bracketed, CANARY, Cause, Checked, Declined, DedicatedFloor, Exchange, Exchanged,
-    Expected, Fixture, Host, Invocation, Legs, Listening, Location, OVER_CEILING, Outcome, ROOT,
-    Row, Rung, SH, SHIM, SYSTEM_CURL, SYSTEM_ZSH, Seen, Services, Signalled, Substitution, Target,
-    Terminal, Traced, Verdict, applies, judge, judge_bracket, judge_coverage, judge_refusal,
-    judge_request, judge_unexamined, over_ceiling_name,
+    Expected, FakeDocker, Fixture, Host, Invocation, Legs, Listening, Location, OVER_CEILING,
+    Outcome, ROOT, Row, Rung, SH, SHIM, SYSTEM_CURL, SYSTEM_ZSH, Seen, Services, Signalled,
+    Substitution, Target, Terminal, Traced, Verdict, applies, judge, judge_bracket, judge_coverage,
+    judge_refusal, judge_request, judge_unexamined, over_ceiling_name,
 };
 use playpen::refusal::EXIT_REFUSED;
 
@@ -88,6 +88,7 @@ pub fn run_on(rows: &[Row], host: &Host) -> Vec<Outcome> {
                     _ => credential_route(row, fixture == Fixture::RestrictedRoute),
                 })
                 .collect(),
+            Fixture::Container => crate::container::rows(&members),
             Fixture::Agent => members
                 .iter()
                 .map(|row| crate::live::live(row, host))
@@ -704,24 +705,24 @@ fn argv_matches(row: &Row) -> Verdict {
 /// The secret the credential-route fixture's minter hands back. Never on a command line and never
 /// in the child's environment: the child holds the phantom, and this is what the destination must
 /// have received in its place.
-const ROUTE_SECRET: &str = "the-real-secret-playpen-injected";
+pub const ROUTE_SECRET: &str = "the-real-secret-playpen-injected";
 
 /// The variable this fixture's one route delivers the phantom in. A name of the suite's own, so it
 /// collides with nothing playpen writes and nothing a kind sets.
-const ROUTE_DELIVERY: &str = "PLAYPEN_SUITE_ROUTE_TOKEN";
+pub const ROUTE_DELIVERY: &str = "PLAYPEN_SUITE_ROUTE_TOKEN";
 
 /// The header the probe presents the phantom in, and so the header the secret must arrive in:
 /// substitution is **in place**, and a proxy that moved it has not done this ([spec §7.3]).
 ///
 /// [spec §7.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#73-session-phantom
-const ROUTE_HEADER: &str = "x-api-key";
+pub const ROUTE_HEADER: &str = "x-api-key";
 
 /// The route's path prefix, which both legs' paths lie under, so each selects the route.
-const ROUTE_PREFIX: &str = "/v1/";
+pub const ROUTE_PREFIX: &str = "/v1/";
 
 /// The path each leg asks for: one per leg, so what arrived at the destination is matched to the
 /// leg that sent it by its own request line rather than by arrival order.
-const PROXIED_PATH: &str = "/v1/messages";
+pub const PROXIED_PATH: &str = "/v1/messages";
 const BYPASSING_PATH: &str = "/v1/bypassed";
 const TUNNELLED_PATH: &str = "/v1/tunnelled";
 
@@ -730,7 +731,7 @@ const TUNNELLED_PATH: &str = "/v1/tunnelled";
 ///
 /// `127.0.0.1` rather than a made-up name because it resolves without the fixture arranging
 /// anything, and the destination's leaf carries it as a SAN beside `localhost`.
-const UNROUTED_HOST: &str = "127.0.0.1";
+pub const UNROUTED_HOST: &str = "127.0.0.1";
 
 /// The one method [`Fixture::RestrictedRoute`]'s rule set allows, on [`PROXIED_PATH`]. The row then
 /// asks for that path with [`DENIED_METHOD`], so what the denial turns on is the **method** and not
@@ -748,7 +749,7 @@ const DENIED_METHOD: &str = "GET";
 /// proxy can make a name resolve.
 ///
 /// [ADR 0016]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0016-the-suite-defines-the-backend-and-an-assertion-that-can-pass-vacuously-is-a-defect.md
-struct Destination {
+pub struct Destination {
     /// `127.0.0.1:<port>`, whose port every leg's authority carries.
     addr: SocketAddr,
     /// Its own root, in PEM, which the launch's `SSL_CERT_FILE` names. Nothing of the host's trust
@@ -766,7 +767,7 @@ struct Destination {
 
 /// Stand up the destination. Its root and leaf are made here and die with the process, so no
 /// trust store of the host's is involved on either side.
-fn destination() -> Result<Destination, String> {
+pub fn destination() -> Result<Destination, String> {
     let failed = |what: &str, e: rcgen::Error| format!("the destination cannot {what}: {e}");
     let root_key = rcgen::KeyPair::generate().map_err(|e| failed("make a root key", e))?;
     let mut root_params =
@@ -874,14 +875,14 @@ fn destination() -> Result<Destination, String> {
 
 impl Destination {
     /// `host:port` for this destination under `host`, which decides whether a route matches it.
-    fn authority(&self, host: &str) -> String {
+    pub fn authority(&self, host: &str) -> String {
         format!("{host}:{}", self.addr.port())
     }
 
     /// Write this destination's root where a launch can name it, and return the path. In the
     /// fixture's own policy directory, which goes with the fixture, so it is reclaimed even on a
     /// run killed before teardown.
-    fn root_in(&self, fixture: &common::Fixture) -> Result<PathBuf, String> {
+    pub fn root_in(&self, fixture: &common::Fixture) -> Result<PathBuf, String> {
         let root = fixture.policy_dir.path().join("destination-root.pem");
         fs::write(&root, &self.root)
             .map(|()| root.clone())
@@ -889,7 +890,7 @@ impl Destination {
     }
 
     /// Every head received so far, and nothing of what a later leg sends.
-    fn received(&self) -> Vec<String> {
+    pub fn received(&self) -> Vec<String> {
         self.received
             .lock()
             .map(|received| received.clone())
@@ -898,7 +899,7 @@ impl Destination {
 
     /// Forget what has arrived, so the outside half of the assertion is not mistaken for the
     /// inside one: the same request is made outside first, and the destination records it too.
-    fn forget(&self) {
+    pub fn forget(&self) {
         if let Ok(mut received) = self.received.lock() {
             received.clear();
         }
@@ -914,7 +915,7 @@ impl Destination {
 /// by having reached something else.
 ///
 /// [ADR 0030]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0030-the-hosts-own-trust-store-is-what-the-host-says-it-is.md
-fn trusting_only<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
+pub fn trusting_only<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
     command
         .env("SSL_CERT_FILE", root)
         .env_remove("SSL_CERT_DIR")
@@ -1252,7 +1253,7 @@ fn zsh_temporaries(row: &Row) -> Verdict {
 
 /// Which leg a request op takes, mirroring the probe's own argument.
 #[derive(Clone, Copy)]
-enum Via {
+pub enum Via {
     Proxy,
     Direct,
 }
@@ -1272,7 +1273,13 @@ impl Via {
 ///
 /// `delivery` names the **variable**, never the value: no token belongs on a command line, where
 /// the host's process table can read it.
-fn request_op(destination: &Destination, via: Via, host: &str, method: &str, path: &str) -> String {
+pub fn request_op(
+    destination: &Destination,
+    via: Via,
+    host: &str,
+    method: &str,
+    path: &str,
+) -> String {
     request_json(
         via,
         &destination.authority(host),
@@ -1284,7 +1291,7 @@ fn request_op(destination: &Destination, via: Via, host: &str, method: &str, pat
 
 /// As [`request_op`], for a caller that has the authority and the delivery variable already — the
 /// manifest's route half reads both out of the manifest rather than from this fixture's constants.
-fn request_json(via: Via, authority: &str, method: &str, path: &str, delivery: &str) -> String {
+pub fn request_json(via: Via, authority: &str, method: &str, path: &str, delivery: &str) -> String {
     serde_json::json!({
         "via": via.named(),
         "method": method,
@@ -1297,7 +1304,7 @@ fn request_json(via: Via, authority: &str, method: &str, path: &str, delivery: &
 }
 
 /// The answer each `request` verdict carried, in order. A probe that broke voids them all.
-fn exchanged(output: &Output) -> Result<Vec<Result<String, String>>, String> {
+pub fn exchanged(output: &Output) -> Result<Vec<Result<String, String>>, String> {
     if !output.status.success() {
         return Err(format!(
             "the probe broke: {}, stderr {:?}",
@@ -2039,6 +2046,30 @@ fn decline(invocation: Invocation) -> Declined {
                 .env_remove("SSL_CERT_DIR");
             command
         }
+        Invocation::Docker(state) => {
+            let document = serde_json::json!({
+                "version": 1,
+                "workspaces": {"w": {"roots": [{"path": fixture.root(), "mode": "read"}]}},
+                "profiles": {"p": {
+                    "workspaces": ["w"],
+                    "toolchain": [],
+                    "container": {"image": "suite", "egress": "open"},
+                }},
+            });
+            let policy = fixture.policy_named("container.json", &document);
+            let bin = TempDir::new().expect("a directory for PATH");
+            let socket = match state {
+                FakeDocker::SocketGranted => fixture.root().join("docker.sock"),
+                FakeDocker::Absent | FakeDocker::NoNetwork => bin.path().join("docker.sock"),
+            };
+            if state != FakeDocker::Absent {
+                fake_docker(&bin.path().join("docker"), &socket);
+            }
+            let mut command = fixture.run_under(&policy, &[canary().to_str().expect("utf-8 path")]);
+            command.env("PATH", bin.path());
+            held.push(bin);
+            command
+        }
         Invocation::UnknownRun => {
             // Well formed, so it is the ring that does not hold it rather than the id that fails
             // to parse.
@@ -2077,6 +2108,24 @@ fn decline(invocation: Invocation) -> Declined {
             None => format!("{}, stderr {stderr:?}", output.status),
         },
     }
+}
+
+/// A `docker` at `at` whose daemon, at `socket`, answers what is asked of it and makes nothing.
+fn fake_docker(at: &Path, socket: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!{}\n\
+         case \"$*\" in\n\
+         *'network create'*) echo 'the suite makes no network' >&2; exit 1 ;;\n\
+         *'context inspect'*) echo 'unix://{}' ;;\n\
+         *SecurityOptions*) echo '[]' ;;\n\
+         *'image inspect'*) echo sha256:0 ;;\n\
+         esac\n",
+        common::os_bin("sh"),
+        socket.display()
+    );
+    fs::write(at, script).expect("write the suite's docker");
+    fs::set_permissions(at, fs::Permissions::from_mode(0o755)).expect("make it executable");
 }
 
 /// `document` with [`ROOT`], [`SH`] and [`CANARY`] replaced by what they name for `fixture`.
@@ -2683,6 +2732,9 @@ fn prepare(action: Action, home: &Path, root: &Path, made: &mut Made) -> Result<
                  has no route"
                     .into(),
             );
+        }
+        Action::Contained(_) => {
+            return Err("a container row launches its own runs".into());
         }
         Action::Live(_) => {
             return Err("a liveness row launches the agent, never the probe".into());

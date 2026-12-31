@@ -299,9 +299,10 @@ fn issued(request: &Request) -> Result<String, String> {
                 .map_err(|e| format!("the CONNECT: {e}"))?;
             let established = head(&mut socket)?;
             if !established.starts_with("HTTP/1.1 200 ") {
-                return Err(format!(
-                    "the proxy did not establish a tunnel: {established:?}"
-                ));
+                // The proxy's own answer is the answer: the request went no further.
+                let mut body = String::new();
+                let _ = socket.read_to_string(&mut body);
+                return Ok(established + &body);
             }
             socket
         }

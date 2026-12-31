@@ -18,8 +18,10 @@ use crate::capability::PathGrant;
 use crate::check;
 use crate::child;
 use crate::code::Code;
+use crate::container;
 use crate::environment;
 use crate::explain;
+use crate::fault::Fault;
 use crate::integrity;
 use crate::kind::{self, Kind};
 use crate::manifest::Manifest;
@@ -603,7 +605,7 @@ fn run(
     // Step 6: everything decidable from this host as it is now. The capability set resolves every
     // root, link and exclusion, refusing any that is missing.
     let roots = resolve::roots(&loaded.policy, selected)?;
-    check_cwd(cwd, &roots)?;
+    let cwd = check_cwd(cwd, &roots)?;
     // The record is open, so the state directory exists; resolved, because the mechanism enforces
     // on real paths.
     let layout = state
@@ -641,14 +643,41 @@ fn run(
     record::refuse_if_reachable(state, &caps.paths)?;
     // Step 7, on every launch, never from a cached verdict: the mechanism first, so a missing
     // capability is named as such rather than surfacing as a canary that could not be confined.
-    probe().require(mechanism::REQUIRED)?;
-    floor_self_test(dedicated_floor, record)?;
+    //
+    // For a container run the mechanism is Docker ([ADR 0036]), so the check is of Docker: that it
+    // is here, is one playpen can stand beside, and holds the image. Nothing has been made yet.
+    //
+    // [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+    let docker = match &selected.container {
+        Some(container) => {
+            if traced_into.is_some() {
+                return Err(Refusal::new(
+                    Code::TraceBackendNoLogging,
+                    "--trace-denials: the boundary of this profile is a container, and Docker \
+                     logs no denial",
+                ));
+            }
+            let state = state.ok_or_else(record::no_state)?;
+            let daemon = container::Daemon::find(container, env, state)?;
+            daemon.refuse_if_reachable(&caps)?;
+            integrity::unwritable(&caps, "the Docker client", daemon.client())?;
+            Some((container, daemon))
+        }
+        None => {
+            probe().require(mechanism::REQUIRED)?;
+            floor_self_test(dedicated_floor, record)?;
+            None
+        }
+    };
     // Which regime denied a unix-socket credential oracle, stated outward only ([spec §6.3]).
     // Not a capability a profile can require: below Landlock ABI 9 the surface is unenforceable,
     // so it is a named residual rather than a refusal of the host.
     //
     // [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
-    record.unix_socket_regime(&mechanism::Regime::probe());
+    record.unix_socket_regime(match docker {
+        Some(_) => container::REGIME.to_owned(),
+        None => mechanism::Regime::probe().stated(),
+    });
     // Step 7's third check: the denial trace's preconditions, each refusing **the flag** by its
     // own code ([spec §14.5]). On macOS, which has none, this is also where every run's recording
     // starts, flag or no flag ([ADR 0035]). Before step 9, so a refusal here
@@ -657,15 +686,24 @@ fn run(
     //
     // [ADR 0035]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0035-macos-records-each-runs-denials-live.md
     // [spec §14.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#145---trace-denials
-    let mut tracing = open_trace(
-        traced_into.as_deref(),
-        state.ok_or_else(record::no_state)?,
-        record.id(),
-    )?;
+    let mut tracing = match docker {
+        Some(_) => None,
+        None => open_trace(
+            traced_into.as_deref(),
+            state.ok_or_else(record::no_state)?,
+            record.id(),
+        )?,
+    };
     if let Some(file) = &traced_into {
         record.tracing(file);
     }
     record.recording(tracing.as_ref().and_then(trace::Tracing::recording));
+    // What will remove the container and its network exists before either does, and is forked
+    // before anything is minted, so it holds no secret.
+    let mut reaper = match &docker {
+        Some((_, daemon)) => Some(container::Reaper::start(daemon, record.id())?),
+        None => None,
+    };
     // Step 9. Removed again when this returns: at teardown, or on any refusal from here on.
     let mut provisioned = layout.provision()?;
     // Step 10: every credential this profile's routes resolve, minted unconfined on the host
@@ -681,7 +719,8 @@ fn run(
     // [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
     let mut credentials = minter::resolve(&loaded.policy, profile, selected)?;
     record.credentials(credentials.iter().map(minter::Minting::recorded).collect());
-    // Step 11: the proxy exists **iff at least one credential route resolves** ([spec §6.2]). It
+    // Step 11: the proxy exists **iff at least one credential route resolves** ([spec §6.2]), and
+    // always for a container, whose only way out it is. It
     // binds here, before the fork, so the port the child's environment names is one that already
     // exists; it starts serving once there is a child to tear down if it dies.
     //
@@ -691,10 +730,17 @@ fn run(
     // run's one phantom made: the CA's private key never leaves this process ([spec §7.3]).
     //
     // [spec §7.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#73-session-phantom
-    let (bound, broker) = match credentials.is_empty() {
+    let network = match &docker {
+        Some((_, daemon)) => Some(daemon.network(record.id())?),
+        None => None,
+    };
+    let (bound, broker) = match credentials.is_empty() && network.is_none() {
         true => (None, None),
         false => {
-            let bound = proxy::bind()?;
+            let bound = match network {
+                Some(network) => proxy::bind_for_container(network)?,
+                None => proxy::bind()?,
+            };
             // Read once, and used twice: the broker verifies destinations against these, and the
             // bundle the child's `SSL_CERT_FILE` names holds them beside the session CA, so what
             // the child trusts cannot drift from what the supervisor does ([#140]).
@@ -725,12 +771,17 @@ fn run(
                     .collect(),
             };
             let routes = credentials.iter().map(minter::Minting::route).collect();
-            let serving = std::sync::Arc::new(proxy::Broker::new(ca, phantom, routes, &roots)?);
-            (Some((bound, serving)), Some(set))
+            let mut serving = proxy::Broker::new(ca, phantom, routes, &roots)?;
+            if let Some((container, _)) = &docker {
+                serving = serving.reaching(container::reach(container));
+            }
+            (Some((bound, std::sync::Arc::new(serving))), Some(set))
         }
     };
     // Step 12: the capability set compiles on this mechanism.
-    backend::check(&caps)?;
+    if docker.is_none() {
+        backend::check(&caps)?;
+    }
     // Step 13: the manifest, written on every run even when nothing is provisioned
     // ([spec §13.1]). It is derived from the same resolution pass as the capability set, so what
     // the agent is told and what the kernel enforces cannot drift.
@@ -765,8 +816,45 @@ fn run(
         Some(kind),
         broker.as_ref(),
     );
-    record.launch(&caps, &env, backend::denial_tag(record.id()))?;
+    let binds = docker.as_ref().map(|(container, _)| {
+        container::binds(&loaded.policy, profile, selected, container, &caps, &layout)
+    });
+    if let (Some((container, _)), Some(binds)) = (&docker, &binds) {
+        record.container(
+            container::Stated::new(profile, container, binds.clone()),
+            container::network(profile, container),
+        );
+    }
+    let tag = match docker {
+        Some(_) => None,
+        None => backend::denial_tag(record.id()),
+    };
+    record.launch(&caps, &env, tag)?;
     let run = record.id().clone();
+    // The container is made whole and not started, so all that is left to do is attach to it.
+    let created = match (&docker, &binds) {
+        (Some((container, daemon)), Some(binds)) => {
+            let id = daemon.create(
+                &run,
+                &container::Inside {
+                    container,
+                    binds,
+                    cwd: &cwd,
+                    env: &env,
+                    argv,
+                },
+            )?;
+            Some((daemon, id))
+        }
+        _ => None,
+    };
+    // What this process forks: the agent, or the client attached to the agent's container, which
+    // is given nothing of the environment the container was.
+    let attached = created.as_ref().map(|(daemon, id)| daemon.attached(id));
+    let (forked, given, confined) = match &attached {
+        Some(client) => (client.as_slice(), &[][..], None),
+        None => (argv, env.as_slice(), Some(&caps)),
+    };
     // Both callbacks write the record, and only one of them ever fires, but the borrow checker
     // cannot see that from two closures: a cell is cheaper than a seam for it.
     let record = std::cell::RefCell::new(record);
@@ -788,9 +876,9 @@ fn run(
     let launched = std::time::SystemTime::now();
     let tracing = std::cell::RefCell::new(tracing.take());
     let status = child::run_confined(
-        &caps,
-        argv,
-        &env,
+        confined,
+        forked,
+        given,
         &run,
         || Ok(()),
         |pid| {
@@ -805,6 +893,23 @@ fn run(
         },
         |fault| record.borrow_mut().fault(fault),
     );
+    // The client's own status does not tell the agent's from a failure of its own, so Docker is
+    // asked. A container that never started is the target that could not be `exec`ed; one whose
+    // end Docker cannot state is a status playpen cannot learn ([ADR 0024]).
+    //
+    // [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
+    let status = match (&created, status) {
+        (Some((daemon, id)), Ok(_)) => match daemon.ended(id) {
+            Ok(container::Ended::Exited(status)) => Ok(status),
+            Ok(container::Ended::NeverStarted(why)) => Err(Refusal::new(
+                Code::TargetExec,
+                format!("the container did not start: {why}"),
+            )),
+            Err(why) => Fault::new(Code::BugStatusUnreadable, why)
+                .abort_container(&run, |fault| record.borrow_mut().fault(fault)),
+        },
+        (_, status) => status,
+    };
     // Step 18, in order: the revokers run while the proxy is still up, then the proxy stops, then
     // the scratch and the ephemeral areas go with `_provisioned`. **No teardown failure changes
     // the exit status** — `status` is already decided, and every failure below goes to the record
@@ -844,6 +949,10 @@ fn run(
             record.borrow_mut().torn_down(why);
         }
     }
+    // The container and its network, before the directories mounted in it.
+    if let Some(left) = reaper.as_mut().and_then(container::Reaper::finish) {
+        record.borrow_mut().torn_down(left);
+    }
     // Last: the ephemeral areas and the run scratch. Removed here rather than left to the drop at
     // the end of this function, so what could not be removed reaches the record while it is still
     // open — the drop stays as the backstop for every path that returns before teardown.
@@ -856,7 +965,7 @@ fn run(
 /// The child starts in the caller's CWD, which must lie inside a granted root ([spec §11.5]).
 ///
 /// [spec §11.5]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#115-working-directory
-fn check_cwd(cwd: std::io::Result<PathBuf>, roots: &[PathGrant]) -> Result<(), Refusal> {
+fn check_cwd(cwd: std::io::Result<PathBuf>, roots: &[PathGrant]) -> Result<PathBuf, Refusal> {
     let cwd = cwd.and_then(|cwd| cwd.canonicalize()).map_err(|e| {
         Refusal::new(
             Code::CwdUngranted,
@@ -864,7 +973,7 @@ fn check_cwd(cwd: std::io::Result<PathBuf>, roots: &[PathGrant]) -> Result<(), R
         )
     })?;
     if cwd_granted(&cwd, roots) {
-        Ok(())
+        Ok(cwd)
     } else {
         Err(Refusal::new(
             Code::CwdUngranted,

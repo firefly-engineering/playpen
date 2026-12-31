@@ -269,6 +269,172 @@ pub struct Profile {
     /// Keyed by agent kind.
     #[serde(default)]
     pub agent_state: BTreeMap<String, AgentState>,
+    /// Run the agent in a Docker container rather than under the kernel mechanism ([ADR 0036]).
+    ///
+    /// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+    #[serde(default)]
+    pub container: Option<Container>,
+}
+
+/// The container a profile's runs are confined by ([spec §21], [ADR 0036]). The caller chooses the
+/// image, the mounts and the command; playpen builds and pulls nothing.
+///
+/// [spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary
+/// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Container {
+    /// An image the daemon already holds, by name or id.
+    #[serde(deserialize_with = "image")]
+    #[schemars(extend("pattern" = IMAGE_PATTERN))]
+    pub image: String,
+    /// What the proxy, the container's only way out, lets through.
+    pub egress: Egress,
+    /// Mounts beside the profile's own roots, each of which is mounted at its own path.
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    /// Who the command runs as, in Docker's `user[:group]` form. Absent, the invoking user's own
+    /// uid and gid, so what the agent writes in a root is the operator's.
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// Which destinations the proxy opens for a container. Either way the proxy is the only way out.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Egress {
+    /// Any destination but the host itself. No claim is made about where traffic goes.
+    Open,
+    /// These destinations and the hosts of the profile's credential routes, and nothing else.
+    Allowlist(Vec<Destination>),
+}
+
+/// One allow-listed destination, written `host` or `host:port`: an exact host name, never a
+/// pattern. The port is 443 where none is written.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Destination {
+    /// In lower case, since host names have none.
+    pub host: String,
+    pub port: u16,
+}
+
+/// The port a destination that names none is reached at.
+pub const HTTPS: u16 = 443;
+
+/// [`Destination`] as the schema states it.
+const DESTINATION_PATTERN: &str = r"^[A-Za-z0-9._-]+(:[0-9]+)?$";
+
+impl TryFrom<String> for Destination {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (host, port) = match text.split_once(':') {
+            Some((host, port)) => (
+                host,
+                port.parse()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| format!("{text:?} has no port after its `:`"))?,
+            ),
+            None => (text.as_str(), HTTPS),
+        };
+        let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        if host.is_empty() || !host.chars().all(named) {
+            return Err(format!(
+                "{text:?} is not a destination: an exact host name, or `host:port`"
+            ));
+        }
+        Ok(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+impl JsonSchema for Destination {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Destination".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "An exact host name, or `host:port`. The port is 443 where none is written.",
+            "type": "string",
+            "pattern": DESTINATION_PATTERN,
+        })
+    }
+}
+
+/// One mount beside the profile's own roots.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mount {
+    /// An absolute host path, or the name of a Docker volume.
+    #[schemars(with = "String")]
+    pub source: MountSource,
+    /// Where it is in the container: an absolute path.
+    #[serde(deserialize_with = "absolute")]
+    pub target: PathBuf,
+    pub mode: Mode,
+}
+
+/// What a mount shows: told apart as Docker tells them, by whether it is an absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum MountSource {
+    Path(PathBuf),
+    Volume(String),
+}
+
+impl TryFrom<String> for MountSource {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        if text.starts_with('/') {
+            return Ok(Self::Path(text.into()));
+        }
+        // Docker's own grammar for a volume name.
+        let rest = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+        if text.starts_with(|c: char| c.is_ascii_alphanumeric()) && text.chars().all(rest) {
+            return Ok(Self::Volume(text));
+        }
+        Err(format!(
+            "{text:?} is neither an absolute path nor the name of a volume"
+        ))
+    }
+}
+
+/// [`image`] as the schema states it.
+const IMAGE_PATTERN: &str = "^[A-Za-z0-9]";
+
+/// An image reference, which starts with a letter or a digit: one that did not would be read by
+/// the Docker client as a flag.
+fn image<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let image = String::deserialize(deserializer)?;
+    if image.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Ok(image);
+    }
+    Err(serde::de::Error::custom(format!(
+        "{image:?} is not an image reference"
+    )))
+}
+
+fn absolute<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(deserializer)?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    Err(serde::de::Error::custom(format!(
+        "{} is not an absolute path",
+        path.display()
+    )))
 }
 
 /// A read-only root for what the agent works *with* ([spec §8.3]). Always read, so no `mode`.

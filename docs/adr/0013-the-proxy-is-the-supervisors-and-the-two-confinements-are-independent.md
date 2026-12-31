@@ -171,3 +171,7 @@ re-bound.
   immunity, `none` + route as a refusal — no longer applies. Bind failure as a refusal, teardown on
   proxy death, the teardown order and the absence of orphan detection all stand; teardown on proxy
   death now rests on `HTTPS_PROXY` pointing every client at the dead port._
+
+- _Amended by [ADR 0036](0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md) ([#224](https://github.com/firefly-engineering/playpen/issues/224)): a container run's proxy listens on the gateway of the run's own
+  network rather than on `127.0.0.1`, and exists whether or not a route resolves. Traffic
+  confinement, retired by [ADR 0020](0020-playpen-claims-credential-confinement-only.md), is claimed there under `allowlist`._

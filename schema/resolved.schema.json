@@ -41,8 +41,19 @@
     "network": {
       "$ref": "#/$defs/ResolvedNetwork"
     },
+    "container": {
+      "description": "The container that is the boundary, and what is claimed of it. Absent under the kernel\nmechanism.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Stated"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "routes": {
-      "description": "The resolved route table ([spec §14.2]): every credential route with its provenance, and\nnever a token. Empty where the profile resolves none, and then no proxy runs at all.\n\n[spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain",
+      "description": "The resolved route table ([spec §14.2]): every credential route with its provenance, and\nnever a token. Empty where the profile resolves none, and then a proxy runs only for a\ncontainer.\n\n[spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ResolvedRoute"
@@ -273,6 +284,13 @@
         "mode": {
           "$ref": "#/$defs/NetworkMode"
         },
+        "hosts": {
+          "description": "What an allow-list holds, beside the hosts of the route table. Empty in every other mode.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "from": {
           "type": "string"
         }
@@ -283,10 +301,118 @@
       ]
     },
     "NetworkMode": {
-      "description": "playpen confines no network traffic ([spec §6.1]): the one mode there is.\n\n[spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined",
+      "description": "playpen confines no network traffic under the kernel mechanism ([spec §6.1]); in a container the\nproxy is the only way out ([spec §21]).\n\n[spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined\n[spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "allow-all"
+          ]
+        },
+        {
+          "description": "Through the proxy alone, which opens any destination but this host.",
+          "type": "string",
+          "const": "proxy-only"
+        },
+        {
+          "description": "Through the proxy alone, which opens the listed hosts and the routed ones.",
+          "type": "string",
+          "const": "allowlist"
+        }
+      ]
+    },
+    "Stated": {
+      "description": "The container as `explain` and the run record state it.",
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "string"
+        },
+        "user": {
+          "type": "string"
+        },
+        "mounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Bind"
+          }
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Claim"
+          }
+        },
+        "from": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "image",
+        "user",
+        "mounts",
+        "claims",
+        "from"
+      ]
+    },
+    "Bind": {
+      "description": "One mount of a run's container, with the authored source that asked for it.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "An absolute host path, or the name of a Docker volume.",
+          "type": "string"
+        },
+        "volume": {
+          "description": "Whether `source` names a volume.",
+          "type": "boolean"
+        },
+        "target": {
+          "type": "string"
+        },
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "from": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "volume",
+        "target",
+        "access",
+        "from"
+      ]
+    },
+    "Claim": {
+      "description": "One surface of the boundary, and whose word it rests on.",
+      "type": "object",
+      "properties": {
+        "surface": {
+          "$ref": "#/$defs/Surface"
+        },
+        "claimed": {
+          "description": "Whether playpen claims it. What it does not claim it states, with who holds it.",
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface",
+        "claimed",
+        "detail"
+      ]
+    },
+    "Surface": {
       "type": "string",
       "enum": [
-        "allow-all"
+        "credentials",
+        "traffic",
+        "filesystem",
+        "processes"
       ]
     },
     "ResolvedRoute": {
