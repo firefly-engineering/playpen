@@ -547,7 +547,7 @@
           }
         },
         "user": {
-          "description": "Who the command runs as, in Docker's `user[:group]` form. Absent, the invoking user's own\nuid and gid, so what the agent writes in a root is the operator's.",
+          "description": "Who the command runs as, in Docker's `user[:group]` form. Absent, the invoking user's own\nuid and gid, so what the agent writes in a root is the operator's. Under a rootless daemon\nthat user is the container's `0:0`, given none of root's capabilities.",
           "type": [
             "string",
             "null"

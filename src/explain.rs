@@ -264,7 +264,12 @@ fn resolve(args: &Args, host: &Host) -> Result<Resolved, Refusal> {
         let binds =
             crate::container::binds(&loaded.policy, &name, selected, container, &caps, &layout);
         (
-            crate::container::Stated::new(&name, container, binds),
+            crate::container::Stated::new(
+                &name,
+                container,
+                crate::container::either_user(container),
+                binds,
+            ),
             crate::container::network(&name, container),
         )
     });

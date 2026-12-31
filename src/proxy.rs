@@ -35,6 +35,7 @@ use std::io::{Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1018,27 +1019,36 @@ impl Subnet {
 ///
 /// [spec §6.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#62-the-broker
 pub fn bind() -> Result<Bound, Refusal> {
-    bind_on(INTERFACE, Clients::Any)
+    bind_on(INTERFACE, Clients::Any, None)
 }
 
 /// Bind the proxy's listener for a container run ([ADR 0036]): on the gateway of the run's own
 /// network, which is the one address of the host's that a container on it is meant to use, and
-/// serving that network alone.
+/// serving that network alone. `rootless` is the socket to bind where the daemon is rootless, made
+/// where its networks are ([`crate::rootless`]).
 ///
 /// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
-pub fn bind_for_container(network: Subnet) -> Result<Bound, Refusal> {
-    bind_on(network.gateway, Clients::Network(network))
+pub fn bind_for_container(network: Subnet, rootless: Option<OwnedFd>) -> Result<Bound, Refusal> {
+    bind_on(network.gateway, Clients::Network(network), rootless)
 }
 
-/// [`bind`], on `interface`.
-fn bind_on(interface: Ipv4Addr, clients: Clients) -> Result<Bound, Refusal> {
+/// [`bind`], on `interface`, with `socket` where one is given.
+fn bind_on(
+    interface: Ipv4Addr,
+    clients: Clients,
+    socket: Option<OwnedFd>,
+) -> Result<Bound, Refusal> {
     let bind_failed = |what: &str, e: std::io::Error| {
         Refusal::new(
             Code::ProxyBind,
             format!("the broker cannot {what} on {interface}: {e}"),
         )
     };
-    let listener = TcpListener::bind((interface, 0)).map_err(|e| bind_failed("bind", e))?;
+    let listener = match socket {
+        Some(socket) => crate::rootless::listen(socket, interface),
+        None => TcpListener::bind((interface, 0)),
+    }
+    .map_err(|e| bind_failed("bind", e))?;
     let addr = listener
         .local_addr()
         .map_err(|e| bind_failed("read back the address it bound", e))?;
@@ -1064,7 +1074,7 @@ impl Bound {
         let stopping = Arc::new(AtomicBool::new(false));
         let accepting = Arc::clone(&stopping);
         // A second descriptor on the same socket, kept here so the socket stays listening at
-        // `addr` until teardown has woken the accept loop by connecting to it.
+        // `addr` until teardown has woken the accept loop through it ([`wake`]).
         //
         // Held, not just the address: the moment the loop returns and drops its descriptor the
         // kernel is free to hand the port to the next socket anyone binds, and a wake-up connect
@@ -1098,10 +1108,10 @@ impl Bound {
 /// The proxy, for as long as the run lasts.
 pub struct Serving {
     stopping: Arc<AtomicBool>,
-    /// Where the listening socket is, which stopping connects to.
+    /// Where the listening socket is.
     addr: SocketAddr,
-    /// A descriptor on the listening socket, held for this value's whole life so that stopping
-    /// connects to a socket that still exists.
+    /// A descriptor on the listening socket, held for this value's whole life so that what
+    /// stopping wakes is that socket.
     listener: Option<TcpListener>,
     /// `None` where the thread could not be spawned, which has already torn the run down.
     served: Option<std::thread::JoinHandle<()>>,
@@ -1114,20 +1124,38 @@ impl Serving {
     /// [spec §4.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#42-launch-sequence
     pub fn stop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
-        // Wakes the accept loop with a connection of its own, which it accepts, sees the flag, and
-        // returns. Not `shutdown` on the listener: Linux wakes a blocked `accept` for that, but
-        // Darwin refuses it with `ENOTCONN` and leaves `accept` blocked. Where the loop has already
-        // returned the connection waits in the backlog of the socket held here, unread. No teardown
-        // failure changes the exit status, so a connect that fails is dropped, and so is the loop:
-        // nothing woke it, so waiting for it would wait forever, as it does in a network namespace
-        // whose loopback can be bound but not connected to.
-        let woken = self.listener.is_some() && TcpStream::connect(self.addr).is_ok();
+        // No teardown failure changes the exit status, so a wake-up that fails is dropped, and so is
+        // the loop: nothing woke it, so waiting for it would wait forever.
+        let woken = self
+            .listener
+            .as_ref()
+            .is_some_and(|listener| wake(listener, self.addr));
         if let Some(served) = self.served.take()
             && woken
         {
             let _ = served.join();
         }
     }
+}
+
+/// Wake a blocked `accept` on `listener`, which is at `addr`, and say whether that worked.
+///
+/// `shutdown` breaks it, and needs no way to `addr`: under a rootless Docker daemon there is none
+/// from here, and an unrelated service of this host's could answer at the same address.
+#[cfg(target_os = "linux")]
+fn wake(listener: &TcpListener, _: SocketAddr) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain call on a descriptor the borrow keeps open.
+    unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) == 0 }
+}
+
+/// Darwin refuses that with `ENOTCONN` and leaves `accept` blocked, so there it is a connection,
+/// which the loop accepts, sees the flag, and returns. Where the loop has already returned the
+/// connection waits in the backlog of `listener`, unread. It can fail, as in a sandbox where
+/// loopback can be bound but not connected to.
+#[cfg(not(target_os = "linux"))]
+fn wake(_: &TcpListener, addr: SocketAddr) -> bool {
+    TcpStream::connect(addr).is_ok()
 }
 
 impl Drop for Serving {
@@ -3486,7 +3514,7 @@ mod tests {
     #[test]
     fn a_listener_that_cannot_bind_is_refused() {
         let nowhere = Ipv4Addr::new(192, 0, 2, 1);
-        let refusal = bind_on(nowhere, Clients::Any)
+        let refusal = bind_on(nowhere, Clients::Any, None)
             .err()
             .expect("bound an address no host holds");
         assert_eq!(refusal.code, Code::ProxyBind);
@@ -3598,7 +3626,7 @@ mod tests {
             prefix: 8,
             gateway: INTERFACE,
         };
-        let bound = bind_for_container(own).expect("bound");
+        let bound = bind_for_container(own, None).expect("bound");
         let addr = bound.addr();
         let mut serving = bound.serve(tunnelling(), 0);
         let mut client = TcpStream::connect(addr).expect("connect");
@@ -3808,13 +3836,13 @@ mod tests {
         }
     }
 
-    /// Stopping returns even where the connection that wakes the accept loop cannot be made, as in
-    /// a network namespace whose loopback is down: binding there succeeds and connecting fails.
-    /// The loop is left blocked in `accept` rather than waited for.
+    /// Stopping returns even where no connection to the listener can be made, as from outside the
+    /// network namespace a rootless Docker daemon's networks are in. Where a connection is what
+    /// wakes the accept loop, the loop is left blocked in `accept` rather than waited for.
     #[test]
     fn stopping_returns_when_the_wake_up_cannot_connect() {
         let mut serving = bind().expect("bound").serve(tunnelling(), 0);
-        // Somewhere refusing connections, standing in for a loopback that cannot be reached.
+        // Somewhere refusing connections, standing in for an address that cannot be reached.
         serving.addr = TcpListener::bind((INTERFACE, 0))
             .and_then(|closed| closed.local_addr())
             .expect("a closed port");

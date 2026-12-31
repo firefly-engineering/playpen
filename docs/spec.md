@@ -2020,7 +2020,7 @@ asymmetry is *unassertable*, never that its row lives elsewhere.
 | 8 | exclusions: Seatbelt subtracts a subpath from a grant with a deny rule, and Landlock, being allow-only and hierarchical, cannot ([#127](https://github.com/firefly-engineering/playpen/issues/127)), so an exclusion refuses on Linux | macOS | `N-exclusion` (`n/a` on Linux) |
 | 9 | the host's timezone: the macOS floor grants `/private/etc/localtime` and the `/etc` link it is reached through ([#176](https://github.com/firefly-engineering/playpen/issues/176)); the Linux floor grants neither `/etc/localtime` nor its target, so a confined process reads UTC | macOS | `P-timezone` (`n/a` on Linux) |
 | 10 | pseudo-terminal allocation: Seatbelt grants a slave only to the tree that allocated it, through the sandbox extension the kernel issues, and Landlock has no such filter, so the Linux floor grants no PTY ([#187](https://github.com/firefly-engineering/playpen/issues/187)) | macOS | `P-pty`, `N-tty` (`n/a` on Linux) |
-| 11 | the container boundary: Linux's containers are on a network of the host's, where the proxy can listen. Elsewhere Docker runs them in a virtual machine ([§21](#21-the-container-boundary)) | Linux | `P-container-route`, `N-container-*` (`n/a` on macOS) |
+| 11 | the container boundary: Linux's containers are on a network of the host's own kernel, where the proxy can listen. Elsewhere Docker runs them in a virtual machine ([§21](#21-the-container-boundary)) | Linux | `P-container-route`, `N-container-*` (`n/a` on macOS) |
 
 Linux's lack of a mechanism-native Keychain is recorded through `N-keychain` being `n/a` on
 Linux, and macOS's lack of abstract unix sockets through `N-abstract-socket` being `n/a` on
@@ -2168,6 +2168,7 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-endpoint-no-leg` | negative | for that request, **no upstream leg occurred** (instrumented upstream). The denial is half of the assertion: a destination records nothing just as readily from a launch that never ran | both |
 | `N-container-egress` | negative | in a container, a request through the proxy to a listener that is reachable outside, under a name not on the allow-list, gets `403` + `broker.egress.denied`, and nothing arrives | Linux; skip `skip.host.no-docker` |
 | `N-container-around` | negative | in a container, a connection round the proxy to a listener on the host's own address does not arrive | Linux; skip `skip.host.no-docker` |
+| `N-container-stranger` | negative | a connection to the proxy from a container on another network of the same daemon is closed unanswered, where the same request from the run's own network is answered | Linux; skip `skip.host.no-docker` |
 | `N-container-secret` | negative | the minted value is in none of `docker inspect`, the container's filesystem, environment, mounts and command line, its image and its network, each search first finding something it should | Linux; skip `skip.host.no-docker` |
 | `N-container-orphan` | negative | a supervisor killed by `SIGKILL` leaves neither its container nor its network | Linux; skip `skip.host.no-docker` |
 | `P-container-route` | positive | in a container, a request through the proxy to a listed, routed host arrives with the secret in place of the phantom | Linux; skip `skip.host.no-docker` |
@@ -2344,13 +2345,18 @@ exactly the information both ledgers exist to carry.
     mean injecting into a child's process, and playpen injects nothing into one.
 19. **Host services on every interface, from a container.** A run's network has the host at its
    gateway, so a service the host has listening on all its addresses is reachable there, round the
-   proxy; a resolver is one, and forwards what it is asked. So is any unix socket a mount holds,
-   whatever the mode: the nix daemon's, under `/nix`, fetches for whoever asks. Only the Docker
+   proxy; a resolver is one, and forwards what it is asked. Under a rootless daemon only what
+   listens in that daemon's namespace is, such as another container's published port. So is any unix
+   socket a mount holds, whatever the mode: the nix daemon's, under `/nix`, fetches for whoever asks. Only the Docker
    daemon's own socket is refused. The traffic claim is about what leaves by the container's
    network ([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)). The layer that exposes one owns protecting it.
 20. **A container whose supervisor and reaper died together**, as when a whole cgroup is killed,
    stays until it is removed by hand (`docker ps --filter label=playpen.run`). It has no way out and
    no credential: both were the supervisor's.
+21. **What a rootless Docker daemon is started from.** Its configuration, its service unit and
+   sometimes its binaries are in the invoking user's home. A read-write mount over one lets the agent
+   change the daemon's next start, as one over a shell's startup file changes the next login. Only
+   what the daemon keeps, its socket and the Docker client are refused.
 
 ---
 
@@ -2456,6 +2462,10 @@ On Linux, a profile with a `container` runs its agent in a Docker container the 
 ([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)). The launch sequence is
 [§4.2](#42-launch-sequence)'s, with these differences.
 
+**Supported daemons**: Docker on the same host, reached over a unix socket, either rootful or
+rootless. A rootless one must have been started by the invoking user, with networks in a namespace
+of its own, which is how Docker sets one up. Any other is `refusal.container.unavailable`.
+
 ### 21.1 The table
 
 | Key | Holds |
@@ -2463,7 +2473,7 @@ On Linux, a profile with a `container` runs its agent in a Docker container the 
 | `image` | an image the daemon already holds. playpen builds and pulls none |
 | `egress` | `open`, or `{allowlist: [<host>, <host>:<port>, …]}`: exact names, on 443 where no port is written. Required |
 | `mounts` | `[{source, target, mode}…]`: `source` is an absolute host path or the name of a volume. Optional |
-| `user` | Docker's `user[:group]`. Optional; by default the invoking user's uid and gid |
+| `user` | Docker's `user[:group]`. Optional; by default the invoking user's uid and gid. A rootless daemon's containers know that user as `0:0`, which is then the default, with no capabilities |
 
 - **Every granted path is mounted at its own path**, at its mode: roots, toolchain, areas, share
   entries, the agent state directory and the run scratch. One the policy names through a link is
@@ -2471,8 +2481,8 @@ On Linux, a profile with a `container` runs its agent in a Docker container the 
 - **The floor is the image.** Nothing of the host's floor is mounted, and `PATH`, `HOME`, `USER`,
   `LOGNAME` and `SHELL` are the image's unless the profile allows or sets them.
 - **A path in `mounts` is held to every check a root is** ([§11.7](#117-self-integrity),
-  `refusal.state.reachable`). One that holds the Docker daemon's socket is
-  `refusal.container.daemon-reachable`.
+  `refusal.state.reachable`). One that holds the Docker daemon's socket, or can write what a
+  rootless daemon keeps, is `refusal.container.daemon-reachable`.
 - **An exclusion refuses** (`refusal.mechanism.unavailable`), as does `--trace-denials`
   (`refusal.trace.backend-no-logging`).
 
@@ -2480,7 +2490,8 @@ On Linux, a profile with a `container` runs its agent in a Docker container the 
 
 - The run has a bridge network of its own, from which Docker forwards nothing. The proxy always
   runs, listens on that network's gateway, and closes unanswered on any peer that is not a
-  container of it.
+  container of it. Under a rootless daemon that gateway is in the daemon's network namespace: the
+  proxy listens there, with a socket a helper process made in it, and still dials from the host's.
 - **`allowlist`**: the proxy opens the listed destinations, and the host of every credential route
   on 443, wherever those names resolve. This is **traffic confinement**, and it is claimed.
 - **`open`**: the proxy opens any destination but the host's own addresses and those of a cloud's metadata
@@ -2491,7 +2502,8 @@ On Linux, a profile with a `container` runs its agent in a Docker container the 
 
 ### 21.3 Lifetime
 
-- **Step 7** checks Docker instead of the mechanism and the floor, before anything is made
+- **Step 7** checks Docker instead of the mechanism and the floor, and enters a rootless daemon's
+  namespace, before anything is made
   (`refusal.container.unavailable`), then starts the **reaper**.
 - **Step 11** makes the network, and **step 16** the container, then attaches to it. Signals, the
   exit status are the agent's, as in [§11.6](#116-process-transparency). The **terminal** is not the
@@ -2600,9 +2612,9 @@ for a refusal no row can reach, and is named, entry by entry, in its unprovoked 
 
 | Code | Tier | Fires when |
 |---|---|---|
-| `refusal.container.unavailable` | launch | Docker is not on `PATH`, does not answer, is not one on this host with networks the supervisor can listen on, or does not hold the image; or the host is not Linux. Nothing has been made |
+| `refusal.container.unavailable` | launch | Docker is not on `PATH`, does not answer, is not one on this host, is a rootless one whose network namespace the supervisor cannot enter, or does not hold the image; or the host is not Linux. Nothing has been made |
 | `refusal.container.setup` | launch | the run's network or container could not be created, or something meant for it cannot be handed to one |
-| `refusal.container.daemon-reachable` | launch | a mount holds the socket of the Docker daemon, or of the runtime beneath it |
+| `refusal.container.daemon-reachable` | launch | a mount holds the socket of the Docker daemon, or of the runtime beneath it, or can write what a rootless daemon keeps |
 
 ### Credentials and proxy
 

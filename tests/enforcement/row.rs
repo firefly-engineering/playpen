@@ -116,7 +116,8 @@ ledger! {
     Timezone => "the host's timezone",
     // Spec §15.4, item 10: Landlock has no filter for a terminal this tree allocated (#187).
     Ptys => "pseudo-terminal allocation",
-    // Spec §15.4, item 11: only on Linux is the host on its containers' network (#224).
+    // [Spec §15.4](https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#154-named-asymmetries),
+    // item 11: only on Linux are containers on the host's own kernel.
     Containers => "the container boundary",
 }
 
@@ -142,10 +143,7 @@ pub enum Precondition {
     ///
     /// [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
     LandlockResolveUnix,
-    /// A Docker daemon answers, and is one a container boundary can stand beside: on this host and
-    /// not rootless ([spec §21]).
-    ///
-    /// [spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary
+    /// A Docker daemon answers, rootful or rootless.
     Docker,
     /// The host has [`SYSTEM_CURL`]. A host whose OS is not an FHS tree has none.
     SystemCurl,
@@ -305,12 +303,9 @@ impl Precondition {
             #[cfg(not(target_os = "linux"))]
             Precondition::LandlockResolveUnix => true,
             Precondition::Docker => std::process::Command::new("docker")
-                .args(["info", "--format", "{{json .SecurityOptions}}"])
+                .args(["info", "--format", "{{.ID}}"])
                 .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && !String::from_utf8_lossy(&output.stdout).contains("name=rootless")
-                }),
+                .is_ok_and(|output| output.status.success()),
             Precondition::SystemCurl => executable(Path::new(SYSTEM_CURL)),
             Precondition::SystemZsh => executable(Path::new(SYSTEM_ZSH)),
             Precondition::OffHostedCi => !host.hosted_ci,
@@ -565,6 +560,8 @@ pub enum Contained {
     Unlisted,
     /// A connection round the proxy, to a listener on the host's own address.
     Around,
+    /// A connection to the proxy from a container on another network of the same daemon.
+    Stranger,
     /// The minted value: in the environment, the filesystem, the image and `docker inspect`.
     Secret,
     /// The container and network of a supervisor killed by `SIGKILL`.
@@ -892,6 +889,10 @@ pub enum FakeDocker {
     NoNetwork,
     /// A client whose daemon's socket is in the profile's own root.
     SocketGranted,
+    /// A client whose daemon says it is rootless, and is served by a process in the suite's own
+    /// network namespace, so there is no other to enter. It makes no network either, and would
+    /// refuse by another code if it were asked for one.
+    Unenterable,
 }
 
 /// Where [`Invocation::Locate`] puts the policy.

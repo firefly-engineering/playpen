@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod record;
 pub mod refusal;
 pub mod resolve;
+pub mod rootless;
 pub mod schema;
 pub mod select;
 pub mod self_test;
