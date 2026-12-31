@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::capability::{Access, Class, Scope};
 use crate::code::Code;
+use crate::container::{Claim, Stated, Surface};
 use crate::fault::Fault;
 use crate::launch::Host;
 use crate::policy::{Policy, coherence};
@@ -214,7 +215,9 @@ fn resolve(args: &Args, host: &Host) -> Result<Resolved, Refusal> {
     provisioned
         .paths
         .retain(|grant| !grant.state_derived || grant.path.exists());
-    crate::backend::check(&provisioned)?;
+    if selected.container.is_none() {
+        crate::backend::check(&provisioned)?;
+    }
     // `explain` of a profile alone names no kind, and a kind is never inferred ([spec §11.2]), so
     // the kind table's entries show only where a shim named one.
     //
@@ -256,9 +259,21 @@ fn resolve(args: &Args, host: &Host) -> Result<Resolved, Refusal> {
     //
     // [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
     let routes = resolve::routes(&loaded.policy, &name, selected);
-    Ok(Resolved::new(absolute(&path), trace, name, &caps, &env)
-        .with_argv(argv)
-        .with_routes(routes))
+    // Stated without asking Docker anything, as the mechanism is not probed here either.
+    let container = selected.container.as_ref().map(|container| {
+        let binds =
+            crate::container::binds(&loaded.policy, &name, selected, container, &caps, &layout);
+        (
+            crate::container::Stated::new(&name, container, binds),
+            crate::container::network(&name, container),
+        )
+    });
+    let resolved = Resolved::new(absolute(&path), trace, name, &caps, &env).with_argv(argv);
+    Ok(match container {
+        Some((stated, network)) => resolved.with_container(stated, network),
+        None => resolved,
+    }
+    .with_routes(routes))
 }
 
 /// The shim named `name`, or the refusal that the policy declares none ([spec §11.3]).
@@ -285,6 +300,9 @@ fn render_resolved(resolved: &Resolved, out: &mut impl Write) -> io::Result<()> 
     )?;
     writeln!(out, "profile   {}", OneLine(&resolved.profile))?;
     render_selection(&resolved.selection, out)?;
+    if let Some(container) = &resolved.container {
+        render_container(container, out)?;
+    }
     writeln!(out, "paths")?;
     for path in &resolved.paths {
         render_grant(&path.path, path.access, path.scope, &path.from, out)?;
@@ -317,12 +335,17 @@ fn render_resolved(resolved: &Resolved, out: &mut impl Write) -> io::Result<()> 
     }
     let mode = match resolved.network.mode {
         NetworkMode::AllowAll => "allow-all",
+        NetworkMode::ProxyOnly => "proxy-only",
+        NetworkMode::Allowlist => "allowlist",
     };
     writeln!(
         out,
         "network   {mode}  (from {})",
         OneLine(&resolved.network.from)
     )?;
+    for host in &resolved.network.hosts {
+        writeln!(out, "  allow {}", OneLine(host))?;
+    }
     render_env(Some(&resolved.env), out)?;
     if !resolved.argv.is_empty() {
         writeln!(out, "argv")?;
@@ -341,6 +364,59 @@ fn render_resolved(resolved: &Resolved, out: &mut impl Write) -> io::Result<()> 
         resolved.unix_socket_regime.as_deref(),
         out,
     )
+}
+
+/// The container that is the boundary ([ADR 0036]): what it runs, what playpen claims of it and
+/// what it only states, and every mount.
+///
+/// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+fn render_container(container: &Stated, out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "container {} as {}  (from {})",
+        OneLine(&container.image),
+        OneLine(&container.user),
+        OneLine(&container.from)
+    )?;
+    render_claims(&container.claims, out)?;
+    for mount in &container.mounts {
+        let access = match mount.access {
+            Access::Read => "read",
+            Access::ReadWrite => "readwrite",
+        };
+        let volume = if mount.volume { "volume " } else { "" };
+        writeln!(
+            out,
+            "  mount {access:<9} {volume}{} at {}  (from {})",
+            OneLine(&mount.source.display().to_string()),
+            OneLine(&mount.target.display().to_string()),
+            OneLine(&mount.from)
+        )?;
+    }
+    Ok(())
+}
+
+/// Each surface, with whether playpen claims it.
+fn render_claims(claims: &[Claim], out: &mut impl Write) -> io::Result<()> {
+    for claim in claims {
+        let surface = match claim.surface {
+            Surface::Credentials => "credentials",
+            Surface::Traffic => "traffic",
+            Surface::Filesystem => "filesystem",
+            Surface::Processes => "processes",
+        };
+        let claimed = if claim.claimed {
+            "claimed"
+        } else {
+            "not claimed"
+        };
+        writeln!(
+            out,
+            "  {surface:<11} {claimed:<11}  {}",
+            OneLine(&claim.detail)
+        )?;
+    }
+    Ok(())
 }
 
 /// The resolved route table ([spec §14.2]): each route's destination, the minter that makes its
@@ -372,7 +448,8 @@ fn render_routes(
         writeln!(out, "regime    {}", OneLine(regime))?;
     }
     writeln!(out, "routes")?;
-    if routes.is_empty() {
+    // A provenance exists exactly where a proxy does.
+    if routes.is_empty() && upstream_roots.is_none() {
         return writeln!(out, "  none, so no proxy runs");
     }
     if let Some(provenance) = upstream_roots {
@@ -598,6 +675,12 @@ fn render_run(replay: &Replay, out: &mut impl Write) -> io::Result<()> {
             // [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
             ("regime", known(record.unix_socket_regime.clone())),
             (
+                "boundary",
+                known(record.container.as_ref().map(|container| {
+                    format!("container {} as {}", container.image, container.user)
+                })),
+            ),
+            (
                 "trace",
                 known(record.denial_trace.as_ref().map(
                     |file| match &record.denial_trace_unverified {
@@ -614,6 +697,9 @@ fn render_run(replay: &Replay, out: &mut impl Write) -> io::Result<()> {
         ];
     for (name, value) in fields {
         writeln!(out, "{name:<9} {}", OneLine(&value))?;
+    }
+    if let Some(container) = &record.container {
+        render_claims(&container.claims, out)?;
     }
     #[cfg(target_os = "macos")]
     if let Some(Denials::Recorded(denials)) = &replay.denials {

@@ -27,11 +27,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::{Access, CapabilitySet, PathGrant, Scope};
 use crate::code::Code;
+use crate::container::Stated;
 use crate::environment::Var;
 use crate::fault::Fault;
 use crate::proxy::Provenance;
 use crate::refusal::Refusal;
-use crate::resolve::ResolvedVar;
+use crate::resolve::{ResolvedNetwork, ResolvedVar};
 use crate::select::Trace;
 
 /// The record format this playpen writes. A reader branches on it before anything else.
@@ -230,7 +231,8 @@ pub struct Record {
     #[serde(default)]
     pub env: Option<Vec<ResolvedVar>>,
     pub launched_at_unix_ms: Option<u64>,
-    /// The confined child's pid.
+    /// The confined child's pid. In a container run, that of the Docker client attached to it: the
+    /// agent's own is the daemon's to know.
     pub pid: Option<libc::pid_t>,
     /// The supervisor's own pid, so a stale record is diagnosable by hand once its lock is gone
     /// ([ADR 0028]). Recording the child's pid without its parent's was odd on its own terms.
@@ -339,6 +341,15 @@ pub struct Record {
     /// [spec §7.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#72-minters
     #[serde(default)]
     pub lapsed: Vec<String>,
+    /// The container that was the boundary ([ADR 0036]), and what was claimed of it. Absent where
+    /// the kernel mechanism was, and in a record written before there was any other.
+    ///
+    /// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Stated>,
+    /// What the container's one way out let through. Absent as `container` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ResolvedNetwork>,
 }
 
 /// How far a run's recording of its denials can be vouched for ([ADR 0035]). Only
@@ -509,6 +520,8 @@ impl RunRecord {
             upstream_roots: None,
             teardown: Vec::new(),
             lapsed: Vec::new(),
+            container: None,
+            network: None,
         };
         // Staged whole, then linked into place: a reader never sees half of one, and a link
         // that exists already is a collision, which refuses rather than overwrites another run.
@@ -572,8 +585,14 @@ impl RunRecord {
     /// recorded is what applied.
     ///
     /// [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
-    pub fn unix_socket_regime(&mut self, regime: &crate::mechanism::Regime) {
-        self.record.unix_socket_regime = Some(regime.stated().to_owned());
+    pub fn unix_socket_regime(&mut self, regime: String) {
+        self.record.unix_socket_regime = Some(regime);
+    }
+
+    /// The container that is this run's boundary, and what its one way out lets through.
+    pub fn container(&mut self, container: Stated, network: ResolvedNetwork) {
+        self.record.container = Some(container);
+        self.record.network = Some(network);
     }
 
     /// How far this run's recording of its denials can be vouched for now, `None` where the

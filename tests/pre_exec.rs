@@ -87,7 +87,7 @@ fn supervise_held_child(ready: libc::c_int, counted: libc::c_int) -> i32 {
         unsafe { libc::_exit(COUNTED.load(Ordering::SeqCst)) }
     };
     child::run_confined(
-        &caps,
+        Some(&caps),
         &argv,
         &[],
         &run,

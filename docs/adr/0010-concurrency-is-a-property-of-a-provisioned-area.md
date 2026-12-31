@@ -101,3 +101,7 @@ enforce it.
   released lock to lie about, by any route including `SIGKILL` of the supervisor. macOS has no
   equivalent and no userspace substitute after `exec`, so it keeps the residual as named asymmetry
   #6._
+
+- _Amended by [ADR 0036](0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md) ([#224](https://github.com/firefly-engineering/playpen/issues/224)): in a container run the supervisor is not the agent's parent,
+  since the agent is the Docker daemon's child. What ends with the supervisor there is ended by a
+  **reaper** it forks first._

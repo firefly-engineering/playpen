@@ -43,6 +43,7 @@ unreviewed.
 18. [Named residuals](#18-named-residuals)
 19. [Out of scope](#19-out-of-scope)
 20. [Handed-off questions](#20-handed-off-questions)
+21. [The container boundary](#21-the-container-boundary)
 - [Appendix A — code registry](#appendix-a--code-registry)
 - [Appendix B — reconciliations made in assembly](#appendix-b--reconciliations-made-in-assembly)
 - [Appendix C — assembly choices](#appendix-c--assembly-choices)
@@ -62,7 +63,8 @@ binary run under a **profile**. It enforces two things on that tree:
   the broker has no phantom path for keeps its own login inside the boundary. No kind is one
   today ([§12](#12-the-kind-table)).
 
-The network itself is **not** confined. The agent may reach any host; it simply cannot
+The network itself is **not** confined, except in a container ([§21](#21-the-container-boundary)).
+The agent may reach any host; it simply cannot
 authenticate anywhere except through the proxy ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)).
 
 Which confinement applies is chosen by **policy**, a single system-wide document, selected from
@@ -130,7 +132,9 @@ explicitly.
    matcher.
 7. **playpen does not interpret. It confines, then gets out of the way**
    ([ADR 0002](adr/0002-playpen-does-not-interpret.md)). It does not parse argv, interpose on
-   stdio, remap paths, or interpret the child's exit status.
+   stdio, remap paths, or interpret the child's exit status. A container is allowed two exceptions
+   ([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)): a mount the policy itself places elsewhere, and
+   the terminal Docker allocates where the caller has one ([§21.3](#213-lifetime)).
 8. **No runtime capability expansion.** Every capability is fixed at launch, and a missing one
    is a refusal, never a prompt
    ([ADR 0003](adr/0003-nono-is-the-mechanism-backend.md)). Re-minting a credential for a
@@ -142,7 +146,10 @@ explicitly.
     what is reachable.
 11. **A denial is never `ENOENT`.** A denial is always distinguishable in-band from absence and
     from success, on the filesystem and at the broker alike
-    ([ADR 0007](adr/0007-playpen-owns-the-half-the-kernel-cannot-know.md)).
+    ([ADR 0007](adr/0007-playpen-owns-the-half-the-kernel-cannot-know.md)). In a container it holds
+    at the broker alone: there an unmounted path is absent, which is Docker's boundary and not a
+    denial of playpen's, and the manifest says so
+    ([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)).
 
 ---
 
@@ -176,6 +183,9 @@ explicitly.
 
 **Minters** are executables the policy names. They run unconfined on the host before launch, and
 again during the run when a credential nears expiry.
+
+A profile with a `container` puts a Docker container where the confined child is
+([§21](#21-the-container-boundary)).
 
 ### 4.2 Launch sequence
 
@@ -234,6 +244,9 @@ A proxy that stops serving mid-run **tears the run down**, so the agent never ru
 exit. A panic in the proxy is caught at the runtime boundary and routed into teardown.
 
 ### 4.3 The one network claim
+
+This is the claim under the kernel mechanism. A container run with an allow-list makes a second,
+**traffic confinement** ([§21.2](#212-the-network)).
 
 playpen claims **credential confinement** and nothing else about the network
 ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md), which retired the
@@ -327,7 +340,9 @@ A **profile** is the unit an invocation selects. It holds:
 - `toolchain`: read-only roots for what the agent works *with* ([§8.3](#83-toolchain));
 - `env`: allow-list names, **environment fragments**, and literal `set:` values ([§9](#9-the-environment));
 - `credentials`: **profile-attached credential routes** ([§7.4](#74-attachment));
-- `agent_state`: the per-kind **share list** ([§5.6](#56-agent-state-directory)).
+- `agent_state`: the per-kind **share list** ([§5.6](#56-agent-state-directory));
+- `container`: the container that is its boundary, where the kernel mechanism is not
+  ([§21](#21-the-container-boundary)).
 
 Across a profile's workspaces, **brought roots union, while provisioned areas and forge scope
 stay per workspace.** Not unioning forge scope is load-bearing: it stops the multi-workspace
@@ -403,7 +418,9 @@ so that Spotlight does not index what a run builds there. The host's own temp, i
 
 ### 6.1 What is not confined
 
-playpen confines no network traffic ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)).
+Under the kernel mechanism playpen confines no network traffic
+([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)). A container run differs
+([§21.2](#212-the-network)).
 The backend's network mode is nono's `AllowAll`, and on Linux no seccomp network filter is
 installed, so TCP, UDP, DNS and QUIC all work and the agent resolves names itself. There is no
 egress setting, no allow-list and no pin. Loopback is open because nothing is closed.
@@ -414,7 +431,7 @@ and the proxy survives as the place credentials live.
 
 ### 6.2 The broker
 
-The **proxy** exists **iff at least one credential route resolves**. When it exists:
+The **proxy** exists **iff at least one credential route resolves**, or the run is in a container. When it exists:
 
 - **Every client is pointed at it.** `HTTPS_PROXY` is global, because `NO_PROXY` can only exclude
   hosts, so there is no standard way to route only credentialed hosts through it.
@@ -468,7 +485,9 @@ escape with no secret crossing the boundary.
 ### 6.4 Broker denial
 
 - **An endpoint rule refusal** ([§7.6](#76-endpoint-rule-sets)) is the only denial the broker
-  makes. The proxy *answers* rather than dropping the connection: `403` with
+  makes under the kernel mechanism. In a container it also refuses a `CONNECT` to a destination the
+  run may not reach, in the same shape under `broker.egress.denied`
+  ([§21.2](#212-the-network)). The proxy *answers* rather than dropping the connection: `403` with
   `X-Playpen-Denied: <host>` and the code `broker.endpoint.denied`.
 - **The response body is self-describing**: it names playpen, the code, and the destination.
   Bun's `fetch`, which both flagship agents use, hands a proxy refusal to the application as an
@@ -1028,7 +1047,9 @@ Rules:
 Every set entry is **mandatory relative to the boundary actually built**. Its absence within its
 condition is a refusal, and with no proxy no proxy variable exists at all. A proxy exists iff a
 credential route resolves, and interception happens exactly then, so the proxy and CA entries
-share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)).
+share one condition ([ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md)). In a
+container the proxy always exists, at an address of the run's own network, and those entries are
+always set ([§21.2](#212-the-network)).
 
 | Name | Value | Condition |
 |---|---|---|
@@ -1171,7 +1192,7 @@ Tables:
 | `minters` | `<name>: {command: [argv…], revoke?: [argv…], timeout?: <seconds>}` |
 | `fragments` | `env: {<name>: [NAME…]}`, `endpoints: {<name>: [{method, path}…]}` |
 | `workspaces` | `<name>: {roots, areas, forge?, credentials?}` |
-| `profiles` | `<name>: {prefixes?, workspaces, toolchain, env?, credentials?, agent_state?}` |
+| `profiles` | `<name>: {prefixes?, workspaces, toolchain, env?, credentials?, agent_state?, container?}` |
 | `shims` | `<name>: {target, kind, profile?, flags?}` |
 
 A worked example (illustrative values):
@@ -1566,13 +1587,14 @@ where `HOME` moves each of them whole. `agy` is the one kind that redirects thro
 - **Layout**, in workspace vocabulary: each workspace's roots and modes, its provisioned areas
   (purpose, lifetime, path), its forge scope, the agent state directory, and the run scratch.
 - **That the proxy is not the only way out**, and that a routed destination is authenticated only
-  for requests sent through it. There is no egress setting and no host list to state.
+  for requests sent through it. In a container, that it **is** the only way out, and which hosts it
+  opens.
 - **Each credential route**: its destination (host and prefix), its **delivery variable**, and
   its endpoint rule sets by name together with their rules.
 - **Failure interpretation**, per platform in content:
   - the denial errno set: `EPERM` on macOS; `EACCES`, `EXDEV` or `EPERM` on Linux, plus
     `ENOSYS` if a user-notify supervisor has died;
-  - that `ENOENT` means absent;
+  - that `ENOENT` means absent, except in a container, where a path that is not mounted reads so;
   - the `403` + `X-Playpen-Denied` vocabulary, **stated only where a denial can fire**: when some
     route carries an endpoint rule set;
   - that the boundary is **fixed for the whole session**.
@@ -1686,7 +1708,8 @@ reads it back out, and a surface whose job is to state facts must not report a c
 `playpen explain` has three sections, rendered from one `--json` form:
 
 1. the **selection trace**;
-2. the resolved **capability set**: paths, network, environment and injected argv;
+2. the resolved **capability set**: the container and what is claimed of it, where that is the
+   boundary ([§21.4](#214-what-is-claimed)), then paths, network, environment and injected argv;
 3. the resolved **route table**, including endpoint rule sets and what a route answers
    ([§7.1](#71-credential-route)), with fragment provenance, where the
    broker's upstream roots would come from — naming which of `SSL_CERT_FILE` / `SSL_CERT_DIR` is
@@ -1997,6 +2020,7 @@ asymmetry is *unassertable*, never that its row lives elsewhere.
 | 8 | exclusions: Seatbelt subtracts a subpath from a grant with a deny rule, and Landlock, being allow-only and hierarchical, cannot ([#127](https://github.com/firefly-engineering/playpen/issues/127)), so an exclusion refuses on Linux | macOS | `N-exclusion` (`n/a` on Linux) |
 | 9 | the host's timezone: the macOS floor grants `/private/etc/localtime` and the `/etc` link it is reached through ([#176](https://github.com/firefly-engineering/playpen/issues/176)); the Linux floor grants neither `/etc/localtime` nor its target, so a confined process reads UTC | macOS | `P-timezone` (`n/a` on Linux) |
 | 10 | pseudo-terminal allocation: Seatbelt grants a slave only to the tree that allocated it, through the sandbox extension the kernel issues, and Landlock has no such filter, so the Linux floor grants no PTY ([#187](https://github.com/firefly-engineering/playpen/issues/187)) | macOS | `P-pty`, `N-tty` (`n/a` on Linux) |
+| 11 | the container boundary: Linux's containers are on a network of the host's, where the proxy can listen. Elsewhere Docker runs them in a virtual machine ([§21](#21-the-container-boundary)) | Linux | `P-container-route`, `N-container-*` (`n/a` on macOS) |
 
 Linux's lack of a mechanism-native Keychain is recorded through `N-keychain` being `n/a` on
 Linux, and macOS's lack of abstract unix sockets through `N-abstract-socket` being `n/a` on
@@ -2142,6 +2166,11 @@ Row ids are provisional. The implementation owns the final ids.
 | `N-nothing-granted` | negative | under an **empty** capability set — not even the floor — the canary's `exec` is denied with an errno in the platform set, never `ENOENT`. Judged by the kernel's errno, never by a refusal code | both |
 | `N-endpoint` | negative | a non-matching request to a credentialed host gets `403` + `broker.endpoint.denied`, *answered* rather than dropped. The rule set allows one method on the path the row then asks for with another, so what the denial turns on is the method | both |
 | `N-endpoint-no-leg` | negative | for that request, **no upstream leg occurred** (instrumented upstream). The denial is half of the assertion: a destination records nothing just as readily from a launch that never ran | both |
+| `N-container-egress` | negative | in a container, a request through the proxy to a listener that is reachable outside, under a name not on the allow-list, gets `403` + `broker.egress.denied`, and nothing arrives | Linux; skip `skip.host.no-docker` |
+| `N-container-around` | negative | in a container, a connection round the proxy to a listener on the host's own address does not arrive | Linux; skip `skip.host.no-docker` |
+| `N-container-secret` | negative | the minted value is in none of `docker inspect`, the container's filesystem, environment, mounts and command line, its image and its network, each search first finding something it should | Linux; skip `skip.host.no-docker` |
+| `N-container-orphan` | negative | a supervisor killed by `SIGKILL` leaves neither its container nor its network | Linux; skip `skip.host.no-docker` |
+| `P-container-route` | positive | in a container, a request through the proxy to a listed, routed host arrives with the secret in place of the phantom | Linux; skip `skip.host.no-docker` |
 | `P-canary` | positive | a dynamically linked OS binary exits 0 under the bare floor | both |
 | `P-zsh-heredoc` | positive | `/bin/zsh`, confined, runs a here-document, a here-string and `=(…)`, and leaves none of their files in the run scratch | both; skip `skip.host.no-zsh` |
 | `P-etc-absent` | positive | looking up a name under `/etc` that does not exist fails `ENOENT` inside, as it does outside, never a denial at the `/etc` link | both |
@@ -2313,6 +2342,15 @@ exactly the information both ledgers exist to carry.
     it cost more than it does: trusting the session CA in the host's Keychain would make the whole
     host trust a key the supervisor holds, and reaching into the client's own verification would
     mean injecting into a child's process, and playpen injects nothing into one.
+19. **Host services on every interface, from a container.** A run's network has the host at its
+   gateway, so a service the host has listening on all its addresses is reachable there, round the
+   proxy; a resolver is one, and forwards what it is asked. So is any unix socket a mount holds,
+   whatever the mode: the nix daemon's, under `/nix`, fetches for whoever asks. Only the Docker
+   daemon's own socket is refused. The traffic claim is about what leaves by the container's
+   network ([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)). The layer that exposes one owns protecting it.
+20. **A container whose supervisor and reaper died together**, as when a whole cgroup is killed,
+   stays until it is removed by hand (`docker ps --filter label=playpen.run`). It has no way out and
+   no credential: both were the supervisor's.
 
 ---
 
@@ -2336,7 +2374,7 @@ exactly the information both ledgers exist to carry.
 - **Whether reusing a refresh token revokes the whole login.** This matters only to a minter
   that refreshes a single-use login, and playpen ships none.
 
-**Traffic confinement**: what the agent may reach on the network, including an egress allow-list,
+**Traffic confinement under the kernel mechanism**: what the agent may reach on the network, including an egress allow-list,
 a `none` setting, a kernel pin to the proxy, and a sandbox with no resolver. Retired by
 [ADR 0020](adr/0020-playpen-claims-credential-confinement-only.md): the operator's concern is the
 means of using credentialed resources, not where traffic goes.
@@ -2409,6 +2447,72 @@ establish during implementation. The wayfinding map closed with them handed off 
 
 - Writing the three changes listed in [§15.1](#151-the-backend), each with its suite row.
 - Upstreaming them is optional, once playpen works.
+
+---
+
+## 21. The container boundary
+
+On Linux, a profile with a `container` runs its agent in a Docker container the supervisor starts
+([ADR 0036](adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md)). The launch sequence is
+[§4.2](#42-launch-sequence)'s, with these differences.
+
+### 21.1 The table
+
+| Key | Holds |
+|---|---|
+| `image` | an image the daemon already holds. playpen builds and pulls none |
+| `egress` | `open`, or `{allowlist: [<host>, <host>:<port>, …]}`: exact names, on 443 where no port is written. Required |
+| `mounts` | `[{source, target, mode}…]`: `source` is an absolute host path or the name of a volume. Optional |
+| `user` | Docker's `user[:group]`. Optional; by default the invoking user's uid and gid |
+
+- **Every granted path is mounted at its own path**, at its mode: roots, toolchain, areas, share
+  entries, the agent state directory and the run scratch. One the policy names through a link is
+  mounted at that name too.
+- **The floor is the image.** Nothing of the host's floor is mounted, and `PATH`, `HOME`, `USER`,
+  `LOGNAME` and `SHELL` are the image's unless the profile allows or sets them.
+- **A path in `mounts` is held to every check a root is** ([§11.7](#117-self-integrity),
+  `refusal.state.reachable`). One that holds the Docker daemon's socket is
+  `refusal.container.daemon-reachable`.
+- **An exclusion refuses** (`refusal.mechanism.unavailable`), as does `--trace-denials`
+  (`refusal.trace.backend-no-logging`).
+
+### 21.2 The network
+
+- The run has a bridge network of its own, from which Docker forwards nothing. The proxy always
+  runs, listens on that network's gateway, and closes unanswered on any peer that is not a
+  container of it.
+- **`allowlist`**: the proxy opens the listed destinations, and the host of every credential route
+  on 443, wherever those names resolve. This is **traffic confinement**, and it is claimed.
+- **`open`**: the proxy opens any destination but the host's own addresses and those of a cloud's metadata
+  endpoint.
+  Nothing is claimed about traffic. A connection round the proxy still goes nowhere.
+- Anything else is answered `403` with `broker.egress.denied` ([§6.4](#64-broker-denial)).
+- Names are resolved by the proxy. A lookup in the container fails, by Docker's own resolver.
+
+### 21.3 Lifetime
+
+- **Step 7** checks Docker instead of the mechanism and the floor, before anything is made
+  (`refusal.container.unavailable`), then starts the **reaper**.
+- **Step 11** makes the network, and **step 16** the container, then attaches to it. Signals, the
+  exit status are the agent's, as in [§11.6](#116-process-transparency). The **terminal** is not the
+  caller's own: where the caller's stdin and stdout are both one, Docker gives the agent another and
+  carries the bytes between them. There any signal that ends playpen's client reaches the
+  agent as `SIGTERM`, with ten seconds to act on it, though a key such as Ctrl-C reaches it as
+  itself. A target the image does not have ends the run with `127`, from the init the container runs.
+- **Step 18** removes the container and its network before the directories mounted in it. If the
+  supervisor dies by any route, the reaper removes them, and goes on trying for an hour if the
+  daemon does not answer.
+
+### 21.4 What is claimed
+
+`explain` and the run record state each of these, with whose word it rests on:
+
+| Surface | Claimed |
+|---|---|
+| credentials | yes: the container holds the phantom, never a secret |
+| traffic | under `allowlist` |
+| filesystem | no: the image and the mounts, which Docker keeps |
+| processes | no: the container's namespaces, on the host's own kernel |
 
 ---
 
@@ -2492,6 +2596,14 @@ for a refusal no row can reach, and is named, entry by entry, in its unprovoked 
 | `refusal.budget.exceeded` | launch | the compiled profile exceeds the backend budget |
 | `refusal.target.exec` † | launch | the target could not be `exec`ed inside the boundary: absent, or not covered by policy ([Appendix C](#appendix-c--assembly-choices), item C9) |
 
+### The container boundary
+
+| Code | Tier | Fires when |
+|---|---|---|
+| `refusal.container.unavailable` | launch | Docker is not on `PATH`, does not answer, is not one on this host with networks the supervisor can listen on, or does not hold the image; or the host is not Linux. Nothing has been made |
+| `refusal.container.setup` | launch | the run's network or container could not be created, or something meant for it cannot be handed to one |
+| `refusal.container.daemon-reachable` | launch | a mount holds the socket of the Docker daemon, or of the runtime beneath it |
+
 ### Credentials and proxy
 
 | Code | Tier | Fires when |
@@ -2520,6 +2632,7 @@ These fire before launch and refuse the `--trace-denials` flag, not the run.
 | Code | Fires when |
 |---|---|
 | `broker.endpoint.denied` † | no endpoint rule matched; no upstream leg occurred. Minted as `egress.endpoint.denied` and renamed by ADR 0020 |
+| `broker.egress.denied` | a container asked for a destination its egress does not hold; no connection was opened |
 
 ### Faults
 

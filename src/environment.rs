@@ -56,6 +56,10 @@ pub const FLOOR: &[&str] = &[
     "TZ",
 ];
 
+/// The floor names that say where things are on this host, or who runs there. A container has its
+/// own answers, in its image.
+pub const OF_THE_HOST: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "SHELL"];
+
 /// The run scratch ([spec §9.2]).
 ///
 /// [spec §9.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#92-set-entries

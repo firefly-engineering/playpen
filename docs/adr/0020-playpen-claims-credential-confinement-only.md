@@ -143,3 +143,7 @@ literal form, and on macOS closing them is a small upstream change.
   confinement._
 - _Amended by [ADR 0034](0034-the-broker-answers-a-refresh-grant-that-presents-the-phantom.md) ([#195](https://github.com/firefly-engineering/playpen/issues/195)): `agy` gained a phantom path and
   keeps credential confinement for every credential. No kind is qualified today._
+
+- _Amended by [ADR 0036](0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md) ([#224](https://github.com/firefly-engineering/playpen/issues/224)): **a container run has an egress setting**, and under `allowlist`
+  claims traffic confinement, because there the network itself is a pin. The retirement stands for
+  the kernel mechanism, on both platforms._

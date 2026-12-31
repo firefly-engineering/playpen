@@ -116,6 +116,8 @@ ledger! {
     Timezone => "the host's timezone",
     // Spec §15.4, item 10: Landlock has no filter for a terminal this tree allocated (#187).
     Ptys => "pseudo-terminal allocation",
+    // Spec §15.4, item 11: only on Linux is the host on its containers' network (#224).
+    Containers => "the container boundary",
 }
 
 /// A host precondition a row needs, each probed explicitly and skipping by its own stable name
@@ -140,6 +142,11 @@ pub enum Precondition {
     ///
     /// [spec §6.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#63-credential-oracles
     LandlockResolveUnix,
+    /// A Docker daemon answers, and is one a container boundary can stand beside: on this host and
+    /// not rootless ([spec §21]).
+    ///
+    /// [spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary
+    Docker,
     /// The host has [`SYSTEM_CURL`]. A host whose OS is not an FHS tree has none.
     SystemCurl,
     /// The host has [`SYSTEM_ZSH`]. macOS ships one; a Linux host has it only if installed.
@@ -264,6 +271,7 @@ impl Precondition {
             Precondition::Nix => "skip.host.no-nix",
             Precondition::Homebrew => "skip.host.no-homebrew",
             Precondition::LandlockResolveUnix => "skip.host.landlock-below-abi-9",
+            Precondition::Docker => "skip.host.no-docker",
             Precondition::SystemCurl => "skip.host.no-system-curl",
             Precondition::SystemZsh => "skip.host.no-zsh",
             Precondition::OffHostedCi => "skip.suite.liveness-not-on-ci",
@@ -296,6 +304,13 @@ impl Precondition {
             // the surface on every macOS version.
             #[cfg(not(target_os = "linux"))]
             Precondition::LandlockResolveUnix => true,
+            Precondition::Docker => std::process::Command::new("docker")
+                .args(["info", "--format", "{{json .SecurityOptions}}"])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && !String::from_utf8_lossy(&output.stdout).contains("name=rootless")
+                }),
             Precondition::SystemCurl => executable(Path::new(SYSTEM_CURL)),
             Precondition::SystemZsh => executable(Path::new(SYSTEM_ZSH)),
             Precondition::OffHostedCi => !host.hosted_ci,
@@ -410,6 +425,12 @@ pub enum Fixture {
     ///
     /// [spec §7.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#76-endpoint-rule-sets
     RestrictedRoute,
+    /// One launch per row in a container of an image the suite makes and removes ([ADR 0036]),
+    /// with the route and the destination of [`Fixture::CredentialRoute`], that destination alone
+    /// on the allow-list.
+    ///
+    /// [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+    Container,
     /// One launch per row of a **real agent**, confined under a profile whose toolchain is the
     /// agent's own package and nothing beside it, with one profile route for `api.anthropic.com`
     /// minted by `playpen-minter-anthropic` and restricted by the shipped
@@ -517,6 +538,8 @@ pub enum Action {
     /// makes a temporary file, and leaves none in `TMPDIR`
     /// ([#211](https://github.com/firefly-engineering/playpen/issues/211)).
     ZshTemporaries,
+    /// What a run in a container does, or leaves. See [`crate::container`].
+    Contained(Contained),
     /// The agent, confined, exits `0` on a trivial invocation that needs no network, then
     /// completes one task through the proxy whose answer only its instruction entry point could
     /// have told it ([spec §17.2], liveness). See [`crate::live`].
@@ -531,6 +554,21 @@ pub enum Action {
     /// [spec §17.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#172-rows
     /// [spec Appendix A]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#appendix-a--code-registry
     CoverCodes,
+}
+
+/// What a container row looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contained {
+    /// A request through the proxy, to the listed and routed name.
+    Routed,
+    /// The same request, to the same listener, under a name not on the allow-list.
+    Unlisted,
+    /// A connection round the proxy, to a listener on the host's own address.
+    Around,
+    /// The minted value: in the environment, the filesystem, the image and `docker inspect`.
+    Secret,
+    /// The container and network of a supervisor killed by `SIGKILL`.
+    Orphaned,
 }
 
 /// Which leg or legs of the proxy a [`Action::Request`] row drives. **Chosen explicitly, never
@@ -597,6 +635,7 @@ impl Action {
                 matches!(fixture, Fixture::CredentialRoute | Fixture::RestrictedRoute)
             }
             Action::ZshTemporaries => fixture == Fixture::SystemShell,
+            Action::Contained(_) => fixture == Fixture::Container,
             Action::Live(_) => fixture == Fixture::Agent,
         }
     }
@@ -832,11 +871,27 @@ pub enum Invocation {
     ///
     /// [ADR 0030]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0030-the-hosts-own-trust-store-is-what-the-host-says-it-is.md
     NoTrustedRoots,
+    /// `playpen run` of a profile whose boundary is a container, with the Docker of the suite's own
+    /// making on that one launch's `PATH`, in the state it says ([spec §21]).
+    ///
+    /// [spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary
+    Docker(FakeDocker),
     /// `playpen explain --run` of a well-formed run id the fixture's ring does not hold
     /// ([spec §14.2]).
     ///
     /// [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
     UnknownRun,
+}
+
+/// What [`Invocation::Docker`] finds on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeDocker {
+    /// Nothing.
+    Absent,
+    /// A client whose daemon answers, and makes no network.
+    NoNetwork,
+    /// A client whose daemon's socket is in the profile's own root.
+    SocketGranted,
 }
 
 /// Where [`Invocation::Locate`] puts the policy.
@@ -1047,6 +1102,10 @@ pub enum Expected {
     ///
     /// [spec §7.6]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#76-endpoint-rule-sets
     NoUpstreamLeg,
+    /// Succeeds outside, and inside there is no way to it; or what the row searches for is in none
+    /// of the places it looks, each shown to have been searched. A container has no route and no
+    /// file rather than a denied one, so no errno is asserted.
+    Nowhere,
     /// No `refusal.*` code of the registry lacks a producing row: a refusal row whose expected
     /// code it is. Fails naming every one that does. There is no exemption list — a code nothing
     /// can provoke is a fault, and belongs under `bug.*` ([ADR 0024]).
@@ -1062,6 +1121,7 @@ impl Expected {
             Expected::Denial
             | Expected::Closed
             | Expected::Brokered(_)
+            | Expected::Nowhere
             | Expected::NoUpstreamLeg => Class::Negative,
             Expected::Succeeds
             | Expected::Absent
@@ -1094,6 +1154,7 @@ impl Expected {
             | Expected::Brokered(_)
             | Expected::TraceBracketed
             | Expected::NoUpstreamLeg
+            | Expected::Nowhere
             | Expected::Covered => None,
         }
     }
@@ -1287,7 +1348,8 @@ pub fn judge(expected: Expected, outside: &Seen, inside: &Seen) -> Verdict {
         (Expected::Succeeds, Seen::Failed { detail, .. }) => {
             Verdict::Fail(format!("fails inside: {detail}"))
         }
-        (Expected::Denial | Expected::Closed, Seen::Succeeded) => {
+        (Expected::Nowhere, Seen::Failed { .. }) => Verdict::Pass,
+        (Expected::Denial | Expected::Closed | Expected::Nowhere, Seen::Succeeded) => {
             Verdict::Fail("reachable inside".into())
         }
         (Expected::Denial, Seen::Failed { cause, detail }) => match cause {
@@ -1541,6 +1603,7 @@ pub fn judge_request(
         | Expected::RecordedAt(..)
         | Expected::Unrecorded(_)
         | Expected::Unexamined(_)
+        | Expected::Nowhere
         | Expected::Covered) => {
             Verdict::Setup(format!("{other:?} is not a credential route's assertion"))
         }

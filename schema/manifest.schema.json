@@ -175,14 +175,21 @@
       ]
     },
     "Network": {
-      "description": "What the agent can know about the network ([spec §6.1], [spec §13.2]). There is no egress\nsetting and no host list to state, so what is stated is the one consequence that matters: the\nproxy is not the only way out, and a routed destination is authenticated *only* for requests\nsent through it.\n\n[spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined\n[spec §13.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#132-content",
+      "description": "What the agent can know about the network ([spec §6.1], [spec §13.2]). Under the kernel\nmechanism the one consequence that matters is that the proxy is not the only way out, and a\nrouted destination is authenticated *only* for requests sent through it. In a container the\nproxy is the only way out, so what it opens is stated too.\n\n[spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined\n[spec §13.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#132-content",
       "type": "object",
       "properties": {
         "egress": {
           "$ref": "#/$defs/Egress"
         },
+        "hosts": {
+          "description": "The destinations an allow-list holds, each `host:port`. The host of every route is\nreachable too. Empty for every other egress.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "routes": {
-          "description": "Credential routes, each with its destination and delivery variable. Empty where the\nprofile resolves none, and then there is no proxy at all.",
+          "description": "Credential routes, each with its destination and delivery variable. Empty where the\nprofile resolves none, and then a proxy runs only for a container.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Route"
@@ -195,12 +202,22 @@
       ]
     },
     "Egress": {
-      "description": "playpen confines no network traffic: the one mode there is.",
+      "description": "What the agent's traffic can reach, and by what means.",
       "oneOf": [
         {
           "description": "Every destination is reachable, by any means, proxy or not.",
           "type": "string",
           "const": "unconfined"
+        },
+        {
+          "description": "Any destination but the host the container runs on, and only through the proxy.",
+          "type": "string",
+          "const": "proxy-only"
+        },
+        {
+          "description": "The listed hosts and the routed ones, and only through the proxy.",
+          "type": "string",
+          "const": "allowlist"
         }
       ]
     },
@@ -279,11 +296,22 @@
           }
         },
         "enoent_means_absent": {
-          "description": "`ENOENT` means absent, and is never a denial.",
+          "description": "`ENOENT` means absent, and is never a denial. False in a container, where a host path that\nis not mounted is absent too.",
           "type": "boolean"
         },
         "broker_denial": {
           "description": "The broker's refusal vocabulary, stated **only where a denial can fire**: where some route\ncarries an endpoint rule set. `null` everywhere else, because a vocabulary for a denial\nthat cannot happen is noise the agent would reason from.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrokerDenial"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "egress_denial": {
+          "description": "The proxy's refusal to open a destination, stated only in a container, the one place it can\nfire.",
           "anyOf": [
             {
               "$ref": "#/$defs/BrokerDenial"
@@ -305,7 +333,7 @@
       ]
     },
     "BrokerDenial": {
-      "description": "The shape of the one denial the broker makes ([spec §6.4]).\n\n[spec §6.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#64-broker-denial",
+      "description": "The shape of a denial the broker makes ([spec §6.4]).\n\n[spec §6.4]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#64-broker-denial",
       "type": "object",
       "properties": {
         "status": {

@@ -22,6 +22,9 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../enforcement/container.rs"]
+#[allow(dead_code)] // the enforcement suite's rows, which its runner reaches
+mod container;
 #[path = "../enforcement/live.rs"]
 mod live;
 #[path = "../enforcement/row.rs"]

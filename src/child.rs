@@ -21,6 +21,8 @@ use crate::supervisor::HeldSignals;
 
 /// Fork, confine the child under `caps`, `exec` `argv` in the inherited CWD with exactly the
 /// environment `env` and nothing inherited beside it, and wait for it.
+/// `caps` is `None` for the Docker client of a container run ([`crate::container`]), which is the
+/// supervisor's own and not the agent: the container is what confines there.
 /// `on_exec` receives the child's pid once the target has been `exec`ed. Returns the status the
 /// supervisor exits with. `run` names the run on a refusal line the child has to write itself.
 ///
@@ -37,7 +39,7 @@ use crate::supervisor::HeldSignals;
 ///
 /// [ADR 0024]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0024-a-status-playpen-cannot-learn-is-a-fault-and-not-a-refusal.md
 pub fn run_confined(
-    caps: &CapabilitySet,
+    caps: Option<&CapabilitySet>,
     argv: &[OsString],
     env: &[Var],
     run: &RunId,
@@ -90,7 +92,7 @@ pub(crate) enum Started {
 /// single-threaded rule. `run` names the run should the report itself fail and the child have
 /// to write the line. While it waits, signals `forwarding` holds are forwarded to the child.
 pub(crate) fn spawn_confined(
-    caps: &CapabilitySet,
+    caps: Option<&CapabilitySet>,
     command: &mut Command,
     run: Option<&RunId>,
     forwarding: Option<&HeldSignals>,
@@ -137,7 +139,7 @@ pub(crate) fn spawn_confined(
 }
 
 fn confine_and_exec(
-    caps: &CapabilitySet,
+    caps: Option<&CapabilitySet>,
     command: &mut Command,
     mut reporter: PipeWriter,
     run: Option<&RunId>,
@@ -148,7 +150,10 @@ fn confine_and_exec(
     die_with_supervisor(supervisor);
     let confined = prepare()
         .and_then(|()| close_inherited_fds(reporter.as_raw_fd()))
-        .and_then(|()| backend::apply(caps, run.and_then(backend::denial_tag).as_deref()));
+        .and_then(|()| match caps {
+            Some(caps) => backend::apply(caps, run.and_then(backend::denial_tag).as_deref()),
+            None => Ok(()),
+        });
     let refusal = match confined {
         Ok(()) => {
             let err = command.exec();
@@ -258,7 +263,7 @@ fn reap(pid: libc::pid_t) {
 /// close-on-exec and so does not survive either.
 ///
 /// [spec §8.7]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#87-file-descriptors
-fn close_inherited_fds(keep: libc::c_int) -> Result<(), Refusal> {
+pub(crate) fn close_inherited_fds(keep: libc::c_int) -> Result<(), Refusal> {
     for fd in open_fds()? {
         if fd > 2 && fd != keep {
             // SAFETY: closing a descriptor this process holds; none is in use by Rust code here.

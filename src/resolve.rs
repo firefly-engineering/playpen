@@ -191,12 +191,35 @@ pub fn capabilities(
             format!("profile {name:?} is not in the policy"),
         ));
     };
-    let mut caps = floor(dedicated_floor)?;
+    // A container's floor is its image, which nothing of this host's stands in for ([ADR 0036]).
+    //
+    // [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
+    let mut caps = match selected.container {
+        Some(_) => CapabilitySet::default(),
+        None => floor(dedicated_floor)?,
+    };
     caps.paths.extend(toolchain(name, selected)?);
     caps.paths.extend(roots(policy, selected)?);
     caps.paths.extend(layout.grants());
     caps.paths.extend(layout.shares()?);
     caps.exclusions = exclusions(policy, name, selected)?;
+    if let Some(container) = &selected.container {
+        // Links are followed on the host, and what they lead to is mounted
+        // ([`crate::container::binds`]).
+        caps.paths.retain(|grant| grant.scope == Scope::Subtree);
+        caps.paths
+            .extend(crate::container::grants(name, container)?);
+        if let Some(exclusion) = caps.exclusions.first() {
+            return Err(Refusal::new(
+                Code::MechanismUnavailable,
+                format!(
+                    "{}: a container cannot subtract {} from the mount that holds it",
+                    exclusion.from,
+                    exclusion.path.display()
+                ),
+            ));
+        }
+    }
     Ok(caps)
 }
 
@@ -273,8 +296,8 @@ pub fn environment(
             });
         }
     }
-    // The proxy's entries exist iff a credential route resolved, which is iff a proxy does: with
-    // no route there is no proxy and no proxy variable ([spec §6.2]).
+    // The proxy's entries exist iff a proxy does, which under the kernel mechanism is iff a
+    // credential route resolved ([spec §6.2]).
     //
     // [spec §6.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#62-the-broker
     if let Some(broker) = broker {
@@ -300,6 +323,14 @@ pub fn environment(
     let mut env = environment::construct(policy, name, selected, host, written, |reference| {
         layout.area(reference)
     });
+    // In a container these are facts about the image and not about this host. A profile that
+    // allows or sets one still has it.
+    if selected.container.is_some() {
+        env.retain(|var| {
+            var.from != environment::FROM_FLOOR
+                || !environment::OF_THE_HOST.contains(&var.name.as_str())
+        });
+    }
     // Relative to the child's own `HOME`, which the agent joins it onto, so it is read from the
     // constructed environment rather than the host's: a profile's `set:` can replace it. With no
     // home a lexical join reads, the entry is not written.
@@ -503,8 +534,13 @@ pub struct Resolved {
     /// macOS Mach services the child may look up; every other service is denied.
     pub mach_services: Vec<ResolvedService>,
     pub network: ResolvedNetwork,
+    /// The container that is the boundary, and what is claimed of it. Absent under the kernel
+    /// mechanism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<crate::container::Stated>,
     /// The resolved route table ([spec §14.2]): every credential route with its provenance, and
-    /// never a token. Empty where the profile resolves none, and then no proxy runs at all.
+    /// never a token. Empty where the profile resolves none, and then a proxy runs only for a
+    /// container.
     ///
     /// [spec §14.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#142-playpen-explain
     #[serde(default)]
@@ -608,16 +644,25 @@ pub struct ResolvedService {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedNetwork {
     pub mode: NetworkMode,
+    /// What an allow-list holds, beside the hosts of the route table. Empty in every other mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
     pub from: String,
 }
 
-/// playpen confines no network traffic ([spec §6.1]): the one mode there is.
+/// playpen confines no network traffic under the kernel mechanism ([spec §6.1]); in a container the
+/// proxy is the only way out ([spec §21]).
 ///
 /// [spec §6.1]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#61-what-is-not-confined
+/// [spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum NetworkMode {
     AllowAll,
+    /// Through the proxy alone, which opens any destination but this host.
+    ProxyOnly,
+    /// Through the proxy alone, which opens the listed hosts and the routed ones.
+    Allowlist,
 }
 
 /// The provenance of what no policy authors and no host decides: the network mode, which is the
@@ -667,8 +712,10 @@ impl Resolved {
                 .collect(),
             network: ResolvedNetwork {
                 mode: NetworkMode::AllowAll,
+                hosts: Vec::new(),
                 from: BUILT_IN.into(),
             },
+            container: None,
             routes: Vec::new(),
             upstream_roots: None,
             unix_socket_regime: Some(crate::mechanism::Regime::probe().stated().to_owned()),
@@ -686,6 +733,20 @@ impl Resolved {
         self
     }
 
+    /// This resolved form with `container` for its boundary, whose network and unix sockets are the
+    /// container's rather than the mechanism's.
+    #[must_use]
+    pub fn with_container(
+        mut self,
+        stated: crate::container::Stated,
+        network: ResolvedNetwork,
+    ) -> Self {
+        self.network = network;
+        self.unix_socket_regime = Some(crate::container::REGIME.into());
+        self.container = Some(stated);
+        self
+    }
+
     /// This resolved form with the route table [`routes`] read from the policy. Separate for the
     /// same reason as the argv: the capability set and the environment are what a boundary is,
     /// and the route table is what the broker inside it will serve.
@@ -695,7 +756,8 @@ impl Resolved {
     /// cannot report a trust store for a run that would have no broker to use it.
     #[must_use]
     pub fn with_routes(mut self, routes: Vec<ResolvedRoute>) -> Self {
-        self.upstream_roots = (!routes.is_empty()).then(crate::proxy::Provenance::from_env);
+        self.upstream_roots = (self.container.is_some() || !routes.is_empty())
+            .then(crate::proxy::Provenance::from_env);
         self.routes = routes;
         self
     }

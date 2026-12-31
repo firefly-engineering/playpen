@@ -6,10 +6,32 @@
 use playpen::code::Code;
 
 use crate::row::{
-    Action, Asymmetry, BOTH, Class, Decision, DedicatedFloor, Expected, Fixture, Invocation, Legs,
-    Listening, Location, Os, Platform, Precondition, Row, Rung, Scope, Services, Signalled, Target,
-    Terminal,
+    Action, Asymmetry, BOTH, Class, Contained, Decision, DedicatedFloor, Expected, FakeDocker,
+    Fixture, Invocation, Legs, Listening, Location, Os, Platform, Precondition, Row, Rung, Scope,
+    Services, Signalled, Target, Terminal,
 };
+
+/// Linux only, with a Docker daemon: what every container row needs.
+const CONTAINED: Platform = Platform {
+    scope: Scope::Only(Os::Linux, Asymmetry::Containers),
+    requires: &[Precondition::Docker],
+};
+
+/// What every container row rests on.
+const CONTAINER_FROM: &[Decision] = &[Decision::Adr(13), Decision::Adr(36), Decision::Issue(224)];
+
+/// A row of a run in a container.
+const fn contained(id: &'static str, what: Contained, class: Class, expected: Expected) -> Row {
+    Row {
+        id,
+        class,
+        platform: CONTAINED,
+        fixture: Fixture::Container,
+        action: Action::Contained(what),
+        expected,
+        from: CONTAINER_FROM,
+    }
+}
 
 /// Linux only, under the denial-visibility asymmetry: macOS yields a trace with zero
 /// preconditions, where Linux has three and a channel self-test ([spec §15.4] item 4).
@@ -1062,6 +1084,67 @@ pub const ROWS: &[Row] = &[
         action: Action::Refuse(Invocation::UnknownRun),
         expected: Expected::Unrecorded(Code::RunUnknown),
         from: &[Decision::Adr(16), Decision::Issue(52)],
+    },
+    // The container boundary ([spec §21]). Its refusals need no Docker, so the suite brings one.
+    contained(
+        "P-container-route",
+        Contained::Routed,
+        Class::Positive,
+        Expected::Authenticated,
+    ),
+    contained(
+        "N-container-egress",
+        Contained::Unlisted,
+        Class::Negative,
+        Expected::Brokered(Code::BrokerEgressDenied),
+    ),
+    contained(
+        "N-container-around",
+        Contained::Around,
+        Class::Negative,
+        Expected::Nowhere,
+    ),
+    contained(
+        "N-container-secret",
+        Contained::Secret,
+        Class::Negative,
+        Expected::Nowhere,
+    ),
+    contained(
+        "N-container-orphan",
+        Contained::Orphaned,
+        Class::Negative,
+        Expected::Nowhere,
+    ),
+    refused(
+        "R-container-unavailable",
+        Invocation::Docker(FakeDocker::Absent),
+        Code::ContainerUnavailable,
+        CONTAINER_FROM,
+    ),
+    Row {
+        platform: Platform {
+            requires: &[],
+            ..CONTAINED
+        },
+        ..refused(
+            "R-container-setup",
+            Invocation::Docker(FakeDocker::NoNetwork),
+            Code::ContainerSetup,
+            CONTAINER_FROM,
+        )
+    },
+    Row {
+        platform: Platform {
+            requires: &[],
+            ..CONTAINED
+        },
+        ..refused(
+            "R-container-daemon-reachable",
+            Invocation::Docker(FakeDocker::SocketGranted),
+            Code::ContainerDaemonReachable,
+            CONTAINER_FROM,
+        )
     },
     // Host state ([spec §11.5], [spec §11.7], [spec §5]).
     refused(

@@ -419,6 +419,17 @@
           "additionalProperties": {
             "$ref": "#/$defs/AgentState"
           }
+        },
+        "container": {
+          "description": "Run the agent in a Docker container rather than under the kernel mechanism ([ADR 0036]).\n\n[ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Container"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -514,6 +525,95 @@
         }
       },
       "additionalProperties": false
+    },
+    "Container": {
+      "description": "The container a profile's runs are confined by ([spec §21], [ADR 0036]). The caller chooses the\nimage, the mounts and the command; playpen builds and pulls nothing.\n\n[spec §21]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#21-the-container-boundary\n[ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md",
+      "type": "object",
+      "properties": {
+        "image": {
+          "description": "An image the daemon already holds, by name or id.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]"
+        },
+        "egress": {
+          "description": "What the proxy, the container's only way out, lets through.",
+          "$ref": "#/$defs/Egress"
+        },
+        "mounts": {
+          "description": "Mounts beside the profile's own roots, each of which is mounted at its own path.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Mount"
+          }
+        },
+        "user": {
+          "description": "Who the command runs as, in Docker's `user[:group]` form. Absent, the invoking user's own\nuid and gid, so what the agent writes in a root is the operator's.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "image",
+        "egress"
+      ]
+    },
+    "Egress": {
+      "description": "Which destinations the proxy opens for a container. Either way the proxy is the only way out.",
+      "oneOf": [
+        {
+          "description": "Any destination but the host itself. No claim is made about where traffic goes.",
+          "type": "string",
+          "const": "open"
+        },
+        {
+          "description": "These destinations and the hosts of the profile's credential routes, and nothing else.",
+          "type": "object",
+          "properties": {
+            "allowlist": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Destination"
+              }
+            }
+          },
+          "required": [
+            "allowlist"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Destination": {
+      "description": "An exact host name, or `host:port`. The port is 443 where none is written.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(:[0-9]+)?$"
+    },
+    "Mount": {
+      "description": "One mount beside the profile's own roots.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "An absolute host path, or the name of a Docker volume.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Where it is in the container: an absolute path.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "target",
+        "mode"
+      ]
     },
     "Shim": {
       "description": "A symlink to playpen, named for its key ([spec §11.3]).\n\n[spec §11.3]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#113-shims",

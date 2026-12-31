@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::code::Code;
 use crate::kind::Kind;
-use crate::manifest::{Lifetime, Manifest};
+use crate::manifest::{Egress, Lifetime, Manifest};
 use crate::refusal::Refusal;
 
 /// What a run renders, and where. `None` where the kind has no known instruction entry point, and
@@ -133,17 +133,45 @@ fn render_workspaces(manifest: &Manifest, text: &mut String) {
 }
 
 fn render_network(manifest: &Manifest, text: &mut String) {
-    let _ = writeln!(
-        text,
-        "\n## The network\n\nplaypen confines no network traffic, so the proxy is not the only \
-         way out. A destination with a credential route below is authenticated only for requests \
-         sent through the proxy; the same request sent any other way arrives unauthenticated."
-    );
-    if manifest.network.routes.is_empty() {
-        let _ = writeln!(
+    let _ = writeln!(text, "\n## The network\n");
+    let _ = match manifest.network.egress {
+        Egress::Unconfined => writeln!(
             text,
-            "\nNo credential route resolves for this profile, and no proxy runs."
-        );
+            "playpen confines no network traffic, so the proxy is not the only way out. A \
+             destination with a credential route below is authenticated only for requests sent \
+             through the proxy; the same request sent any other way arrives unauthenticated."
+        ),
+        Egress::ProxyOnly => writeln!(
+            text,
+            "This container's only way out is the proxy that `HTTPS_PROXY` names, which opens a \
+             tunnel to any destination but the host this container runs on. A connection made any \
+             other way fails, and so does looking a host name up: the proxy resolves names."
+        ),
+        Egress::Allowlist => writeln!(
+            text,
+            "This container's only way out is the proxy that `HTTPS_PROXY` names, which opens a \
+             tunnel to the destinations listed here and to no other. A connection made any other \
+             way fails, and so does looking a host name up: the proxy resolves names."
+        ),
+    };
+    if !manifest.network.hosts.is_empty() {
+        let _ = writeln!(text, "\nDestinations the proxy opens:\n");
+        for host in &manifest.network.hosts {
+            let _ = writeln!(text, "- `{host}`");
+        }
+    }
+    if manifest.network.routes.is_empty() {
+        let _ = match manifest.network.egress {
+            Egress::Unconfined => writeln!(
+                text,
+                "\nNo credential route resolves for this profile, and no proxy runs."
+            ),
+            Egress::ProxyOnly | Egress::Allowlist => writeln!(
+                text,
+                "\nNo credential route resolves for this profile, so the proxy authenticates \
+                 nothing."
+            ),
+        };
         return;
     }
     let _ = writeln!(text, "\nCredential routes:\n");
@@ -187,12 +215,25 @@ fn render_failure(manifest: &Manifest, text: &mut String) {
             text,
             "- `ENOENT` means the path is absent. It is never how the boundary refuses."
         );
+    } else {
+        let _ = writeln!(
+            text,
+            "- `ENOENT` means the path is not in this container. It may still exist on the host."
+        );
     }
     if let Some(denial) = &failure.broker_denial {
         let _ = writeln!(
             text,
             "- A request a credential route's rule set does not allow comes back as `{}` with the \
              header `{}` and the code `{}`. No request reached the destination.",
+            denial.status, denial.header, denial.code
+        );
+    }
+    if let Some(denial) = &failure.egress_denial {
+        let _ = writeln!(
+            text,
+            "- A destination the proxy will not open is answered `{}` to the `CONNECT`, with the \
+             header `{}` and the code `{}`.",
             denial.status, denial.header, denial.code
         );
     }
@@ -240,6 +281,43 @@ mod tests {
     use crate::policy::Policy;
     use crate::provision::Layout;
     use crate::record::RunId;
+
+    /// What the agent is told of the network is what its container has, not what the mechanism has.
+    #[test]
+    fn a_container_is_told_its_one_way_out() {
+        let of = |egress: serde_json::Value| {
+            let text = serde_json::json!({
+                "version": 1,
+                "profiles": {"p": {"workspaces": [], "toolchain": [],
+                    "container": {"image": "a", "egress": egress}}},
+            });
+            let policy = Policy::parse(&text.to_string(), Path::new("/p.json")).expect("parses");
+            let selected = &policy.profiles["p"];
+            let id = RunId::allocate().expect("id");
+            let layout = Layout::new(Path::new("/s"), &id, &policy, "p", selected, claude());
+            let manifest = Manifest::new(&policy, "p", selected, &layout, Path::new("/s/a"));
+            render(&manifest, claude(), Path::new("/s/a"), &[])
+                .expect("rendered")
+                .text
+        };
+        let listed = of(serde_json::json!({"allowlist": ["mirror.example"]}));
+        let open = of(serde_json::json!("open"));
+        assert!(listed.contains("- `mirror.example:443`"), "{listed}");
+        for told in [&listed, &open] {
+            assert!(!told.contains("confines no network traffic"), "{told}");
+            assert!(!told.contains("no proxy runs"), "{told}");
+            assert!(
+                !told.contains("It is never how the boundary refuses"),
+                "{told}"
+            );
+            assert!(told.contains("only way out"), "{told}");
+            assert!(told.contains("broker.egress.denied"), "{told}");
+        }
+        assert!(
+            open.contains("but the host this container runs on"),
+            "{open}"
+        );
+    }
 
     fn claude() -> &'static Kind {
         crate::kind::require("claude").expect("a known kind")
