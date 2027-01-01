@@ -181,31 +181,103 @@ in
       ];
     }).config.environment.etc."playpen/policy.yaml".source;
 }
-// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-  nixos-document =
-    let
-      config =
-        (nixpkgs.lib.nixosSystem {
-          modules = [
-            self.nixosModules.default
-            {
-              nixpkgs.hostPlatform = system;
-              system.stateVersion = "25.05";
-              boot.loader.grub.enable = false;
-              fileSystems."/" = {
-                device = "none";
-                fsType = "tmpfs";
-              };
-              programs.playpen = {
-                enable = true;
-                inherit policy;
-              };
-            }
-          ];
-        }).config;
-    in
-    pkgs.runCommand "nixos-document" { } ''
-      cp ${config.environment.etc."playpen/policy.yaml".source} $out
-      [ -e ${config.system.path}/share/playpen/floor/closure ]
+// lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+  let
+    nixos =
+      extra:
+      (nixpkgs.lib.nixosSystem {
+        modules = [
+          self.nixosModules.default
+          {
+            nixpkgs.hostPlatform = system;
+            system.stateVersion = "25.05";
+            boot.loader.grub.enable = false;
+            fileSystems."/" = {
+              device = "none";
+              fsType = "tmpfs";
+            };
+            programs.playpen = {
+              enable = true;
+              inherit policy;
+            };
+          }
+          extra
+        ];
+      }).config;
+
+    # Distinct store paths that differ from playpen's own `bash` and `coreutils`, each carrying a
+    # transitive dependency (`dash` and `hello`) so the check proves the floor takes their whole
+    # closures, not just the link target's top-level path.
+    altBinsh = pkgs.runCommand "alt-binsh" { } ''
+      mkdir -p "$out/bin"
+      ln -s ${pkgs.dash}/bin/dash "$out/bin/sh"
     '';
-}
+    altUsrbinenv = pkgs.runCommand "alt-usrbinenv" { } ''
+      mkdir -p "$out/bin"
+      ln -s ${pkgs.hello}/bin/hello "$out/bin/env"
+    '';
+  in
+  {
+    nixos-document =
+      let
+        config = nixos { };
+      in
+      pkgs.runCommand "nixos-document" { } ''
+        cp ${config.environment.etc."playpen/policy.yaml".source} $out
+        [ -e ${config.system.path}/share/playpen/floor/closure ]
+      '';
+
+    # A NixOS host whose `/bin/sh` and `/usr/bin/env` point to packages other than playpen's own
+    # gets both — and their transitive closures — in its module-installed floor (#230).
+    nixos-floor-host-links =
+      let
+        config = nixos {
+          environment.binsh = "${altBinsh}/bin/sh";
+          environment.usrbinenv = "${altUsrbinenv}/bin/env";
+        };
+      in
+      pkgs.runCommand "nixos-floor-host-links" { } ''
+        closure=${config.system.path}/share/playpen/floor/closure
+        # Non-vacuous: neither target is in playpen's standalone flake floor.
+        ! grep -Fxq ${altBinsh} ${self.packages.${system}.floor}/closure
+        ! grep -Fxq ${altUsrbinenv} ${self.packages.${system}.floor}/closure
+        # Both host targets and their transitive closures are in the NixOS system floor.
+        grep -Fxq ${altBinsh} "$closure"
+        grep -Fxq ${pkgs.dash} "$closure"
+        grep -Fxq ${altUsrbinenv} "$closure"
+        grep -Fxq ${pkgs.hello} "$closure"
+        # The floor stays a declared closure: no coarse `/nix/store` grant, and no marker leak.
+        ! grep -Fxq /nix/store "$closure"
+        ! grep -q playpen-floor-extra-roots "$closure"
+        touch $out
+      '';
+
+    # A host that has turned either or both links off still builds and keeps the remaining link
+    # (and the floor's own commands) in its closure.
+    nixos-floor-without-host-links =
+      let
+        noBinsh = nixos {
+          environment.binsh = null;
+          environment.usrbinenv = "${altUsrbinenv}/bin/env";
+        };
+        noUsrbinenv = nixos {
+          environment.binsh = "${altBinsh}/bin/sh";
+          environment.usrbinenv = null;
+        };
+        neither = nixos {
+          environment.binsh = null;
+          environment.usrbinenv = null;
+        };
+      in
+      pkgs.runCommand "nixos-floor-without-host-links" { } ''
+        [ -s ${noBinsh.system.path}/share/playpen/floor/closure ]
+        [ -s ${noUsrbinenv.system.path}/share/playpen/floor/closure ]
+        [ -s ${neither.system.path}/share/playpen/floor/closure ]
+        [ -x ${neither.system.path}/share/playpen/floor/bin/true ]
+        [ -x ${neither.system.path}/share/playpen/floor/bin/sh ]
+        grep -Fxq ${altUsrbinenv} ${noBinsh.system.path}/share/playpen/floor/closure
+        grep -Fxq ${altBinsh} ${noUsrbinenv.system.path}/share/playpen/floor/closure
+        touch $out
+      '';
+  }
+)

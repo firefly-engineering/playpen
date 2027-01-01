@@ -94,19 +94,33 @@ in
       # The dedicated floor goes into the system generation, where playpen finds it with no
       # variable set and it rolls back with the system that built it ([spec §8.2]).
       #
+      # Built from the host's `pkgs` with the host's `/bin/sh` and `/usr/bin/env` targets added to
+      # its closure, so both links execute under the floor regardless of what nixpkgs playpen's
+      # flake is pinned to. Either link may be turned off (`null`) by the host.
+      #
       # [spec §8.2]: https://github.com/firefly-engineering/playpen/blob/main/docs/spec.md#82-the-floor
-      nixos = {
-        environment.etc."playpen/policy.yaml".source = document;
-        environment.systemPackages = [
-          cfg.package
-          shims
-          (pkgs.runCommand "playpen-system-floor" { } ''
-            mkdir -p "$out/share/playpen"
-            ln -s ${ours.floor} "$out/share/playpen/floor"
-          '')
-        ];
-        environment.pathsToLink = [ "/share/playpen" ];
-      };
+      nixos =
+        let
+          floor = import ./floor.nix {
+            inherit pkgs;
+            extraRoots = lib.filter (p: p != null) [
+              config.environment.binsh
+              config.environment.usrbinenv
+            ];
+          };
+        in
+        {
+          environment.etc."playpen/policy.yaml".source = document;
+          environment.systemPackages = [
+            cfg.package
+            shims
+            (pkgs.runCommand "playpen-system-floor" { } ''
+              mkdir -p "$out/share/playpen"
+              ln -s ${floor} "$out/share/playpen/floor"
+            '')
+          ];
+          environment.pathsToLink = [ "/share/playpen" ];
+        };
     }
     .${tier}
   );
