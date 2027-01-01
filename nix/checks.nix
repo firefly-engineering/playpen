@@ -122,12 +122,17 @@ let
       grep -F ${lib.escapeShellArg expected} ${failure}/testBuildFailure.log
       touch $out
     '';
+
+  # Fails the build unless `grep` reads the file and finds no match (exit 1): both a match (exit 0)
+  # and a read error such as a missing file or directory (exit 2) fail the check (ADR 0016).
+  # A bare `! grep` is ignored by bash's `set -e`.
+  assertAbsent = args: ''{ rc=0; grep ${args} || rc=$?; [ "$rc" -eq 1 ]; }'';
 in
 {
   # A standalone home-manager configuration, so the module reads no `osConfig`: there is none.
   home-document = pkgs.runCommand "home-document" { nativeBuildInputs = [ pkgs.yq-go ]; } ''
     # Unset options are absent, never null.
-    ! grep -q null ${document}
+    ${assertAbsent "-q null ${document}"}
     [ "$(yq '.profiles.p.env.set.CARGO_HOME.area' ${document})" = w/cache ]
     # A store path is a literal value, never a module to import.
     [ "$(yq '.profiles.p.env.set.JJ_CONFIG' ${document})" = ${jjConfig} ]
@@ -239,16 +244,16 @@ in
       pkgs.runCommand "nixos-floor-host-links" { } ''
         closure=${config.system.path}/share/playpen/floor/closure
         # Non-vacuous: neither target is in playpen's standalone flake floor.
-        ! grep -Fxq ${altBinsh} ${self.packages.${system}.floor}/closure
-        ! grep -Fxq ${altUsrbinenv} ${self.packages.${system}.floor}/closure
+        ${assertAbsent "-Fxq ${altBinsh} ${self.packages.${system}.floor}/closure"}
+        ${assertAbsent "-Fxq ${altUsrbinenv} ${self.packages.${system}.floor}/closure"}
         # Both host targets and their transitive closures are in the NixOS system floor.
         grep -Fxq ${altBinsh} "$closure"
         grep -Fxq ${pkgs.dash} "$closure"
         grep -Fxq ${altUsrbinenv} "$closure"
         grep -Fxq ${pkgs.hello} "$closure"
         # The floor stays a declared closure: no coarse `/nix/store` grant, and no marker leak.
-        ! grep -Fxq /nix/store "$closure"
-        ! grep -q playpen-floor-extra-roots "$closure"
+        ${assertAbsent ''-Fxq /nix/store "$closure"''}
+        ${assertAbsent ''-q playpen-floor-extra-roots "$closure"''}
         touch $out
       '';
 
