@@ -36,35 +36,7 @@
       # and this shell cannot disagree.
       rustVersion = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
 
-      # A dedicated floor, for a host whose OS is not an FHS tree ([spec §8.2]). It carries the
-      # OS's own command binaries under `bin`, the canary among them at `bin/true`, and at
-      # `closure` the store paths they need, one per line.
-      #
-      # `closureInfo` is the generator and the only author of that list, as for a toolchain
-      # closure (spec §8.3, §16.1): nothing hand-written can widen it, and playpen grants one
-      # root per line rather than a coarse `/nix/store` root, which would be a leak.
-      #
-      # coreutils and bash, because that is what the FHS floor already grants: `/bin` and
-      # `/usr/bin` are floor subtrees, so on an FHS host every OS command, shell included, is
-      # inside the floor. A floor carrying less than that would be a narrower floor, not a
-      # faithful one.
-      floorFor =
-        pkgs:
-        pkgs.runCommand "playpen-floor" { } ''
-          mkdir -p "$out/bin"
-          for exe in ${pkgs.coreutils}/bin/*; do
-            ln -s "$exe" "$out/bin/$(basename "$exe")"
-          done
-          ln -s ${pkgs.bash}/bin/sh "$out/bin/sh"
-          cp ${
-            pkgs.closureInfo {
-              rootPaths = [
-                pkgs.coreutils
-                pkgs.bash
-              ];
-            }
-          }/store-paths "$out/closure"
-        '';
+      floorFor = pkgs: import ./nix/floor.nix { inherit pkgs; };
 
       module =
         tier:
