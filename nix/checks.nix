@@ -218,6 +218,30 @@ in
     '';
   in
   {
+    # The dedicated floor carries the OS's standard commands (`grep`, `sed`, `find`, `xargs`,
+    # `awk` alongside `coreutils` and `sh`), each resolving into a store path on its declared
+    # closure list (#232).
+    floor-commands =
+      let
+        floor = self.packages.${system}.floor;
+      in
+      pkgs.runCommand "floor-commands" { } ''
+        closure=${floor}/closure
+        [ -s "$closure" ]
+        if grep -Fxq /nix/store "$closure"; then
+          exit 1
+        fi
+        for cmd in true sh grep sed find xargs awk; do
+          exe=${floor}/bin/$cmd
+          [ -x "$exe" ]
+          target=$(readlink -f "$exe")
+          rel=''${target#/nix/store/}
+          [ "$rel" != "$target" ]
+          grep -Fxq "/nix/store/''${rel%%/*}" "$closure"
+        done
+        touch $out
+      '';
+
     nixos-document =
       let
         config = nixos { };

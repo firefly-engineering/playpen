@@ -47,6 +47,14 @@ against the 108 ADR 0014 measured for a full agent toolchain and the 1000-to-110
 probed. Verified: under a floor of those 10 roots the dynamically linked canary exits 0 as a
 throwaway child, and the suite's ten runnable rows pass.
 
+_Amended by [#232](https://github.com/firefly-engineering/playpen/issues/232): **the floor also
+carries `gnugrep`, `gnused`, `findutils` and `gawk`.** An FHS floor grants those alongside
+`coreutils` and `bash` through `/bin` and `/usr/bin`, so without them a confined process could
+search files on an FHS host and not on NixOS. Measured from `cache.nixos.org` with the locked
+nixpkgs at `2aad3b9` on `x86_64-linux` without the host's extra roots, the closure goes from **13
+store paths** (59.9 MiB) to **18 store paths** (68.9 MiB), adding `gnugrep`, `gnused`, `findutils`,
+`gawk` and `pcre2`._
+
 **Granting the store coarsely is the leak ADR 0014 was written to close, and the dedicated floor
 does not do it.** The 120 `home-manager-files` derivations each carrying a readable `.ssh/config`
 are still there. A dedicated floor grants one root per declared path, so the store as a whole is
@@ -117,6 +125,10 @@ host.
   and a suite that cannot find a canary fails for a reason that is about the host rather than
   about the change under test. On an FHS host it is harmless: the same floor, with a 10-path
   closure added.
+
+  _Amended by [#232](https://github.com/firefly-engineering/playpen/issues/232): 18 store paths
+  once `gnugrep`, `gnused`, `findutils` and `gawk` are included (measured on `x86_64-linux` at
+  `2aad3b9`, without host extra roots)._
 
 - **Linux now has a Nix-linked C toolchain in the dev shell.** ADR 0014's reasoning for
   withholding one is a dyld fact: a Nix-linked binary loads from `/nix/store`, which no boundary
