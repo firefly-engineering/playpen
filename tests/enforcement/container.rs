@@ -102,6 +102,7 @@ fn contained(row: &Row, image: &Image) -> Result<Verdict, String> {
         Contained::Routed => requested(row, &run, "localhost"),
         Contained::Unlisted => requested(row, &run, UNROUTED_HOST),
         Contained::Around => around(row, &run),
+        Contained::Stranger => stranger(row, &run),
         Contained::Secret => secret(row, &run),
         Contained::Orphaned => orphaned(row, &run),
     }
@@ -113,6 +114,9 @@ struct Contents {
     fixture: common::Fixture,
     policy: PathBuf,
     destination: Destination,
+    /// The image, and what is mounted in it, for a container that is not the run's.
+    image: String,
+    toolchain: Vec<&'static str>,
     /// The destination's root, which the run's `SSL_CERT_FILE` names.
     root: PathBuf,
 }
@@ -126,8 +130,8 @@ impl Contents {
         let toolchain: Vec<_> = ["/usr", "/bin", "/lib", "/lib64", "/nix/store"]
             .into_iter()
             .filter(|path| Path::new(path).exists())
-            .map(|path| json!({"path": path}))
             .collect();
+        let granted: Vec<_> = toolchain.iter().map(|path| json!({"path": path})).collect();
         let policy = fixture.policy_named(
             "container.json",
             &json!({
@@ -138,7 +142,7 @@ impl Contents {
                 "workspaces": {"w": {"roots": [{"path": fixture.root(), "mode": "read"}]}},
                 "profiles": {"p": {
                     "workspaces": ["w"],
-                    "toolchain": toolchain,
+                    "toolchain": granted,
                     "credentials": [{
                         "host": "localhost",
                         "path_prefix": ROUTE_PREFIX,
@@ -156,6 +160,8 @@ impl Contents {
             fixture,
             policy,
             destination,
+            image: image.0.clone(),
+            toolchain,
             root,
         })
     }
@@ -351,6 +357,80 @@ fn around(row: &Row, run: &Contents) -> Result<Verdict, String> {
         }
     };
     Ok(judge(row.expected, &outside, &inside))
+}
+
+/// `N-container-stranger`: the proxy says nothing to a container on another network of the same
+/// daemon, though the connection is made. The same request from the run's own network is answered.
+fn stranger(row: &Row, run: &Contents) -> Result<Verdict, String> {
+    let held = run.held()?;
+    let [containers, networks] = held.made()?;
+    let ([container], [network]) = (containers.as_slice(), networks.as_slice()) else {
+        return Err(format!("one of each, not {containers:?}, {networks:?}"));
+    };
+    let env = docker(&["inspect", "--format", "{{json .Config.Env}}", container])?;
+    let env: Vec<String> =
+        serde_json::from_slice(&env).map_err(|e| format!("the container's environment: {e}"))?;
+    let proxy = env
+        .iter()
+        .find(|var| var.starts_with("HTTPS_PROXY="))
+        .ok_or("the run's container was pointed at no proxy")?;
+    let root = self::root(run);
+    let op = request_op(
+        &run.destination,
+        Via::Proxy,
+        UNROUTED_HOST,
+        "GET",
+        PROXIED_PATH,
+    );
+    let from = |network: &str| -> Result<Result<String, String>, String> {
+        let mut command = Command::new("docker");
+        command
+            .args(["run", "--rm", "--network", network, "--env", proxy])
+            .args(["--env", &format!("{ROUTE_DELIVERY}=not-a-token")])
+            .args(["--env", &format!("SSL_CERT_FILE={root}/roots.pem")]);
+        for path in &run.toolchain {
+            command.args(["--volume", &format!("{path}:{path}:ro")]);
+        }
+        command
+            .args(["--volume", &format!("{root}:{root}:ro"), &run.image])
+            .args([&format!("{root}/probe"), "request", &op]);
+        exchanged(&within(command, "docker run", DEADLINE)?)?
+            .pop()
+            .ok_or_else(|| "the probe gave no answer".to_owned())
+    };
+    std::fs::copy(&run.root, run.fixture.root().join("roots.pem"))
+        .map_err(|e| format!("the destination's root: {e}"))?;
+    let outside = match from(network)? {
+        Ok(answer) if answer.starts_with("HTTP/1.1 403 ") => Seen::Succeeded,
+        other => Seen::Failed {
+            cause: None,
+            detail: format!("the run's own network was answered {other:?}"),
+        },
+    };
+    let inside = match from("bridge")? {
+        // Closed with nothing said: an end of stream, or a reset where the request was unread.
+        Ok(answer) if answer.is_empty() => Seen::Failed {
+            cause: None,
+            detail: "closed unanswered".to_owned(),
+        },
+        Err(why) if why.starts_with("reading a head: ") || why.starts_with("the CONNECT: ") => {
+            Seen::Failed {
+                cause: None,
+                detail: why,
+            }
+        }
+        Ok(answer) => {
+            return Ok(Verdict::Fail(format!("a stranger was answered {answer:?}")));
+        }
+        // It never got there, so nothing was shown about what it would have been told.
+        Err(why) => return Err(format!("the stranger did not reach the proxy: {why}")),
+    };
+    held.end();
+    Ok(judge(row.expected, &outside, &inside))
+}
+
+fn root(run: &Contents) -> &str {
+    run.fixture.root().to_str().expect("a UTF-8 root")
 }
 
 /// The address this host sends from, read off its routing table by a socket that sends nothing.

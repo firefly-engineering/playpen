@@ -294,7 +294,8 @@ pub struct Container {
     #[serde(default)]
     pub mounts: Vec<Mount>,
     /// Who the command runs as, in Docker's `user[:group]` form. Absent, the invoking user's own
-    /// uid and gid, so what the agent writes in a root is the operator's.
+    /// uid and gid, so what the agent writes in a root is the operator's. Under a rootless daemon
+    /// that user is the container's `0:0`, given none of root's capabilities.
     #[serde(default)]
     pub user: Option<String>,
 }

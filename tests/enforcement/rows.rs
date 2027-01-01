@@ -1105,6 +1105,12 @@ pub const ROWS: &[Row] = &[
         Expected::Nowhere,
     ),
     contained(
+        "N-container-stranger",
+        Contained::Stranger,
+        Class::Negative,
+        Expected::Nowhere,
+    ),
+    contained(
         "N-container-secret",
         Contained::Secret,
         Class::Negative,
@@ -1122,6 +1128,18 @@ pub const ROWS: &[Row] = &[
         Code::ContainerUnavailable,
         CONTAINER_FROM,
     ),
+    Row {
+        platform: Platform {
+            requires: &[],
+            ..CONTAINED
+        },
+        ..refused(
+            "R-container-rootless",
+            Invocation::Docker(FakeDocker::Unenterable),
+            Code::ContainerUnavailable,
+            &[Decision::Adr(36), Decision::Issue(228)],
+        )
+    },
     Row {
         platform: Platform {
             requires: &[],

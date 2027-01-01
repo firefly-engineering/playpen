@@ -11,6 +11,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1847,6 +1848,7 @@ fn decline(invocation: Invocation) -> Declined {
     let mut runs = fixture.runs();
     // What an invocation made that must outlive playpen's run.
     let mut held: Vec<TempDir> = Vec::new();
+    let mut serving = None;
     // A run of the suite's own holding what this one is refused for, let go once it is.
     let mut holder = None;
     let mut command = match invocation {
@@ -2060,10 +2062,19 @@ fn decline(invocation: Invocation) -> Declined {
             let bin = TempDir::new().expect("a directory for PATH");
             let socket = match state {
                 FakeDocker::SocketGranted => fixture.root().join("docker.sock"),
-                FakeDocker::Absent | FakeDocker::NoNetwork => bin.path().join("docker.sock"),
+                FakeDocker::Absent | FakeDocker::NoNetwork | FakeDocker::Unenterable => {
+                    bin.path().join("docker.sock")
+                }
             };
+            if state == FakeDocker::Unenterable {
+                serving = Some(UnixListener::bind(&socket).expect("the daemon's socket"));
+            }
             if state != FakeDocker::Absent {
-                fake_docker(&bin.path().join("docker"), &socket);
+                let options = match serving {
+                    Some(_) => r#"["name=rootless"]"#,
+                    None => "[]",
+                };
+                fake_docker(&bin.path().join("docker"), &socket, options);
             }
             let mut command = fixture.run_under(&policy, &[canary().to_str().expect("utf-8 path")]);
             command.env("PATH", bin.path());
@@ -2077,6 +2088,7 @@ fn decline(invocation: Invocation) -> Declined {
         }
     };
     let output = command.stdin(Stdio::null()).output().expect("run playpen");
+    drop(serving);
     let released = holder.map(release);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let text = match stderr.lines().collect::<Vec<_>>().as_slice() {
@@ -2110,15 +2122,17 @@ fn decline(invocation: Invocation) -> Declined {
     }
 }
 
-/// A `docker` at `at` whose daemon, at `socket`, answers what is asked of it and makes nothing.
-fn fake_docker(at: &Path, socket: &Path) {
+/// A `docker` at `at` whose daemon, at `socket`, states `options` as its security options, answers
+/// what is asked of it and makes nothing.
+fn fake_docker(at: &Path, socket: &Path, options: &str) {
     use std::os::unix::fs::PermissionsExt;
     let script = format!(
         "#!{}\n\
          case \"$*\" in\n\
          *'network create'*) echo 'the suite makes no network' >&2; exit 1 ;;\n\
          *'context inspect'*) echo 'unix://{}' ;;\n\
-         *SecurityOptions*) echo '[]' ;;\n\
+         *SecurityOptions*) echo '{options}' ;;\n\
+         *DockerRootDir*) echo /nonexistent ;;\n\
          *'image inspect'*) echo sha256:0 ;;\n\
          esac\n",
         common::os_bin("sh"),

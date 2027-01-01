@@ -22,7 +22,7 @@ needs is missing, it refuses to launch. It never downgrades silently.
 On Linux, a profile can instead run its agent [in a Docker container](#in-a-container). What
 playpen claims differs:
 
-| | Kernel mechanism (macOS, Linux) | Container (Linux, rootful Docker) |
+| | Kernel mechanism (macOS, Linux) | Container (Linux, Docker rootful or rootless) |
 |---|---|---|
 | Credentials: no real secret inside | claimed | claimed |
 | Traffic: only listed hosts are reachable | not claimed: any host is | claimed with an `allowlist`; not with `open` |

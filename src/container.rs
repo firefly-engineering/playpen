@@ -14,6 +14,9 @@
 //! made and outliving a supervisor that is killed, so the ordinary end and a `SIGKILL` take the
 //! same path.
 //!
+//! **The daemon may be rootless.** Then that gateway is in a namespace of the daemon's, which
+//! [`crate::rootless`] gets a socket in, and the invoking user is the container's root.
+//!
 //! The daemon is driven through the `docker` client. No value of the environment reaches its
 //! command line, where the host's process table would show it, nor its own environment, where a
 //! `LD_LIBRARY_PATH` meant for the agent would act on it.
@@ -25,7 +28,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -153,10 +156,11 @@ pub struct Stated {
 }
 
 impl Stated {
-    pub fn new(profile: &str, container: &Container, mounts: Vec<Bind>) -> Self {
+    /// `user` is [`Daemon::user`], or [`either_user`] where no daemon was asked.
+    pub fn new(profile: &str, container: &Container, user: String, mounts: Vec<Bind>) -> Self {
         Self {
             image: container.image.clone(),
-            user: user(container),
+            user,
             mounts,
             claims: claims(container),
             from: format!("profile:{profile}.container"),
@@ -180,12 +184,24 @@ pub fn network(profile: &str, container: &Container) -> ResolvedNetwork {
     }
 }
 
-/// Who the command runs as.
-fn user(container: &Container) -> String {
+/// The invoking user in a container of a rootless daemon, which maps the one that started it to
+/// root there, and every other id to one that owns nothing of theirs.
+const ROOTLESS_USER: &str = "0:0";
+
+/// The invoking user, as a rootful daemon's containers number them.
+fn invoking_user() -> String {
+    // SAFETY: neither call has preconditions.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    format!("{uid}:{gid}")
+}
+
+/// Who the command runs as, where which kind of daemon runs it is not known.
+pub fn either_user(container: &Container) -> String {
     container.user.clone().unwrap_or_else(|| {
-        // SAFETY: neither call has preconditions.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        format!("{uid}:{gid}")
+        format!(
+            "{}, or {ROOTLESS_USER} under a rootless daemon",
+            invoking_user()
+        )
     })
 }
 
@@ -400,6 +416,8 @@ pub struct Daemon {
     config: PathBuf,
     /// The id of the image, so what was checked is what runs.
     image: String,
+    /// Where a rootless daemon keeps its images and containers. `None` for a rootful one.
+    rootless_data: Option<PathBuf>,
 }
 
 impl Daemon {
@@ -444,6 +462,7 @@ impl Daemon {
             endpoint,
             config: state.join("no-docker-config"),
             image: String::new(),
+            rootless_data: None,
         };
         let options = daemon
             .run(&["info", "--format", "{{json .SecurityOptions}}"])
@@ -465,11 +484,15 @@ impl Daemon {
             .iter()
             .any(|option| option.split(',').any(|field| field == "name=rootless"))
         {
-            return Err(unavailable(format!(
-                "the Docker daemon at {} is rootless: its networks are in a namespace of its own, \
-                 where the proxy cannot listen",
-                daemon.endpoint
-            )));
+            let data = daemon
+                .run(&["info", "--format", "{{.DockerRootDir}}"])
+                .map_err(|e| {
+                    unavailable(format!(
+                        "the Docker daemon at {} does not say where it keeps its data: {e}",
+                        daemon.endpoint
+                    ))
+                })?;
+            daemon.rootless_data = Some(data.trim().into());
         }
         daemon.image = daemon
             .run(&[
@@ -490,6 +513,44 @@ impl Daemon {
         Ok(daemon)
     }
 
+    /// Where this daemon's socket is.
+    fn socket(&self) -> &Path {
+        Path::new(self.endpoint.trim_start_matches("unix://"))
+    }
+
+    /// For a rootless daemon, a socket the proxy can listen with on a network of its, or
+    /// `refusal.container.unavailable` where its namespace cannot be entered. `None` for a rootful
+    /// one, whose networks are the host's. Makes nothing.
+    pub fn listening(&self) -> Result<Option<OwnedFd>, Refusal> {
+        if self.rootless_data.is_none() {
+            return Ok(None);
+        }
+        crate::rootless::listener_socket(self.socket())
+            .map(Some)
+            .map_err(|e| {
+                unavailable(format!(
+                    "the Docker daemon at {} is rootless, and the proxy cannot listen in the \
+                     namespace its networks are in: {e}",
+                    self.endpoint
+                ))
+            })
+    }
+
+    /// Who the command runs as: whom the profile says, and otherwise the invoking user.
+    pub fn user(&self, container: &Container) -> String {
+        self.identity(container).0
+    }
+
+    /// [`Daemon::user`], and the capabilities it is denied. The root that is only the invoking user
+    /// has none of root's, as that user has none under a rootful daemon.
+    fn identity(&self, container: &Container) -> (String, &'static str) {
+        match (&container.user, &self.rootless_data) {
+            (Some(user), _) => (user.clone(), "NET_RAW"),
+            (None, Some(_)) => (ROOTLESS_USER.to_owned(), "ALL"),
+            (None, None) => (invoking_user(), "NET_RAW"),
+        }
+    }
+
     /// The `docker` client found, which runs unconfined on the next launch.
     pub fn client(&self) -> &Path {
         &self.client
@@ -498,10 +559,39 @@ impl Daemon {
     /// Refuse if a granted path holds the socket of the daemon, or of the runtime beneath it.
     /// Whoever reaches one starts a container of their own choosing, so it is a way out of any
     /// container, read-only mount or not.
+    ///
+    /// Refuse too if one can write what a rootless daemon keeps, which the invoking user owns: the
+    /// daemon starts containers from what it reads there.
     pub fn refuse_if_reachable(&self, caps: &CapabilitySet) -> Result<(), Refusal> {
-        let own = self.endpoint.trim_start_matches("unix://");
-        for socket in [own, "/run/docker.sock", "/run/containerd/containerd.sock"] {
-            let socket = Path::new(socket);
+        let mut sockets = vec![
+            self.socket().to_owned(),
+            "/run/docker.sock".into(),
+            "/run/containerd/containerd.sock".into(),
+        ];
+        if let Some(data) = &self.rootless_data {
+            // Its own containerd's, in the directory it is given for them.
+            sockets.push(
+                self.socket()
+                    .with_file_name("docker/containerd/containerd.sock"),
+            );
+            let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
+            if let Some(grant) = caps.paths.iter().find(|grant| {
+                grant.access == Access::ReadWrite
+                    && (data.starts_with(&grant.path) || grant.path.starts_with(&data))
+            }) {
+                return Err(Refusal::new(
+                    Code::ContainerDaemonReachable,
+                    format!(
+                        "{}: the mount of {} can write {}, from which the rootless Docker daemon \
+                         starts its containers",
+                        grant.from,
+                        grant.path.display(),
+                        data.display()
+                    ),
+                ));
+            }
+        }
+        for socket in sockets {
             let resolved = socket.canonicalize().unwrap_or_else(|_| socket.to_owned());
             if let Some(grant) = caps
                 .paths
@@ -606,6 +696,7 @@ impl Daemon {
             )));
         }
         let name = named(run);
+        let (user, denied) = self.identity(container);
         let mut command = self.command();
         command
             .args(["create", "--name", &name])
@@ -621,8 +712,8 @@ impl Daemon {
             // Else everything the agent prints is kept in the daemon's own logs.
             .args(["--log-driver", "none"])
             .args(["--security-opt", "no-new-privileges"])
-            .args(["--cap-drop", "NET_RAW"])
-            .args(["--user", &user(container)])
+            .args(["--cap-drop", denied])
+            .args(["--user", &user])
             .arg("--workdir")
             .arg(cwd)
             .args(["--env-file", "/dev/stdin", "--interactive"]);
@@ -1047,6 +1138,61 @@ mod tests {
         ] {
             assert!(container(bad.clone()).is_err(), "{bad} was accepted");
         }
+    }
+
+    fn daemon(rootless: Option<PathBuf>) -> Daemon {
+        Daemon {
+            client: "/usr/bin/docker".into(),
+            endpoint: "unix:///run/user/1000/docker.sock".into(),
+            config: "/none".into(),
+            image: "sha256:0".into(),
+            rootless_data: rootless,
+        }
+    }
+
+    /// The invoking user is a rootless daemon's root, and the profile's own word is kept.
+    #[test]
+    fn the_invoking_user_is_root_to_a_rootless_daemon_alone() {
+        let mut policy = container(serde_json::json!({"image": "a", "egress": "open"}))
+            .expect("parses")
+            .profiles["p"]
+            .container
+            .clone()
+            .expect("a container");
+        assert_eq!(daemon(None).identity(&policy), (invoking_user(), "NET_RAW"));
+        let rootless = daemon(Some("/data".into()));
+        assert_eq!(rootless.identity(&policy), ("0:0".into(), "ALL"));
+        policy.user = Some("7:8".into());
+        assert_eq!(rootless.identity(&policy), ("7:8".into(), "NET_RAW"));
+    }
+
+    /// What a rootless daemon keeps is the invoking user's, so a mount can hold it, and one that
+    /// can write it, or part of it, refuses. Its runtime's socket refuses at any mode.
+    #[test]
+    fn a_mount_that_reaches_a_rootless_daemon_refuses() {
+        let rootless = daemon(Some("/home/op/.local/share/docker".into()));
+        let code = |daemon: &Daemon, path: &str, access| {
+            let caps = CapabilitySet {
+                paths: vec![PathGrant {
+                    path: path.into(),
+                    access,
+                    scope: Scope::Subtree,
+                    from: "profile:p.container.mounts[0]".into(),
+                    state_derived: false,
+                }],
+                ..CapabilitySet::default()
+            };
+            daemon.refuse_if_reachable(&caps).map_err(|e| e.code)
+        };
+        let refused = Err(Code::ContainerDaemonReachable);
+        for held in ["/home/op", "/home/op/.local/share/docker/containers"] {
+            assert_eq!(code(&rootless, held, Access::ReadWrite), refused, "{held}");
+            assert_eq!(code(&rootless, held, Access::Read), Ok(()), "{held}");
+        }
+        assert_eq!(code(&rootless, "/home/op/src", Access::ReadWrite), Ok(()));
+        let runtime = "/run/user/1000/docker";
+        assert_eq!(code(&rootless, runtime, Access::Read), refused);
+        assert_eq!(code(&daemon(None), "/home/op", Access::ReadWrite), Ok(()));
     }
 
     /// A root named through a link above it is mounted at both its names, and the link itself

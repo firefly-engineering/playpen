@@ -648,7 +648,10 @@ fn run(
     // is here, is one playpen can stand beside, and holds the image. Nothing has been made yet.
     //
     // [ADR 0036]: https://github.com/firefly-engineering/playpen/blob/main/docs/adr/0036-a-container-can-be-the-boundary-and-the-proxy-its-only-way-out.md
-    let docker = match &selected.container {
+    //
+    // A rootless daemon's networks are where only a socket made there can listen, so it is made
+    // here, where failing to is still a refusal of the host.
+    let (docker, rootless) = match &selected.container {
         Some(container) => {
             if traced_into.is_some() {
                 return Err(Refusal::new(
@@ -661,12 +664,13 @@ fn run(
             let daemon = container::Daemon::find(container, env, state)?;
             daemon.refuse_if_reachable(&caps)?;
             integrity::unwritable(&caps, "the Docker client", daemon.client())?;
-            Some((container, daemon))
+            let rootless = daemon.listening()?;
+            (Some((container, daemon)), rootless)
         }
         None => {
             probe().require(mechanism::REQUIRED)?;
             floor_self_test(dedicated_floor, record)?;
-            None
+            (None, None)
         }
     };
     // Which regime denied a unix-socket credential oracle, stated outward only ([spec §6.3]).
@@ -738,7 +742,7 @@ fn run(
         true => (None, None),
         false => {
             let bound = match network {
-                Some(network) => proxy::bind_for_container(network)?,
+                Some(network) => proxy::bind_for_container(network, rootless)?,
                 None => proxy::bind()?,
             };
             // Read once, and used twice: the broker verifies destinations against these, and the
@@ -819,9 +823,9 @@ fn run(
     let binds = docker.as_ref().map(|(container, _)| {
         container::binds(&loaded.policy, profile, selected, container, &caps, &layout)
     });
-    if let (Some((container, _)), Some(binds)) = (&docker, &binds) {
+    if let (Some((container, daemon)), Some(binds)) = (&docker, &binds) {
         record.container(
-            container::Stated::new(profile, container, binds.clone()),
+            container::Stated::new(profile, container, daemon.user(container), binds.clone()),
             container::network(profile, container),
         );
     }

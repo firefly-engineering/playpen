@@ -65,7 +65,9 @@ A reference host is one on which no row skips, so it holds every precondition th
 - `brew --prefix` names a prefix whose `Cellar` and `opt` the user can write, on Linux too
   (`skip.host.no-homebrew`);
 - on Linux, Landlock offers ABI 9 or later (`skip.host.landlock-below-abi-9`);
-- on Linux, a Docker daemon that is not rootless answers the invoking user (`skip.host.no-docker`).
+- on Linux, a Docker daemon answers the invoking user (`skip.host.no-docker`). The suite tests the
+  one `DOCKER_HOST` or the current context names, so it is run once for a rootful daemon and once
+  for a rootless one.
 
 The suite runs as an ordinary user, never as root: `R-process-fork` provokes its refusal with
 `RLIMIT_NPROC`, which Linux does not enforce for root.

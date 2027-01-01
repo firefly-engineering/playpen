@@ -8,8 +8,10 @@ A profile may declare a `container`. A run of it starts a Docker container that 
 owns, in place of confining a forked child with the kernel mechanism. The supervisor keeps what
 [ADR 0013](0013-the-proxy-is-the-supervisors-and-the-two-confinements-are-independent.md) gave it:
 the minted secrets and the **proxy**. The container gets the **phantom**, `HTTPS_PROXY`, and a
-network with no other way out. Linux only, with a rootful Docker daemon on the same host
-([#224](https://github.com/firefly-engineering/playpen/issues/224)).
+network with no other way out. Linux only, with a Docker daemon on the same host
+([#224](https://github.com/firefly-engineering/playpen/issues/224)): a rootful one, or a rootless
+one the invoking user started
+([#228](https://github.com/firefly-engineering/playpen/issues/228)).
 
 ## Why
 
@@ -36,6 +38,15 @@ Under the kernel mechanism nothing changes, and the retirement stands.
 - **The proxy listens on that network's gateway**, at a port the kernel picks, and answers only
   addresses of that network other than the gateway. A connection from
   the host, from a container on another network or from another machine is closed unanswered.
+- **Under a rootless daemon it listens in the daemon's namespace, and dials from the host's.** That
+  daemon's networks, gateways included, are in a network namespace of its own. A socket belongs for
+  good to the namespace it was made in, so a helper process enters that one, makes a socket and
+  passes it back, and the supervisor binds it to the gateway. The namespace belongs to the user that
+  started the daemon, and that is all the right it takes to enter. It is entered when Docker is
+  checked, so where it cannot be, the run refuses before anything is made.
+- **Unless the profile says otherwise, the agent runs as the invoking user.** A rootless daemon maps
+  that user to its containers' root, and every other id to one that owns nothing of theirs. So there
+  the agent is `0:0`, with every capability dropped: it may do what the invoking user may.
 - **A name is looked up by the proxy, never in the container.** Docker's resolver
   forwards what it cannot answer, which is a way out for whatever a name can spell, so it is
   pointed at the container's own loopback, where nothing answers.
@@ -52,10 +63,11 @@ Under the kernel mechanism nothing changes, and the retirement stands.
   reaper gone or unable sweeps once itself, and records what is left. A daemon that is away
   when the run ends is asked again for an hour.
 - **Docker is checked before anything is made**: the client on `PATH`, a daemon that answers on a
-  local unix socket and is not rootless, and the image. What is missing is
+  local unix socket, the namespace of a rootless one, and the image. What is missing is
   `refusal.container.unavailable`.
 - **A mount that holds the daemon's socket refuses.** Whoever reaches it starts a container with no
-  boundary. So does a mount through which the Docker client itself could be rewritten.
+  boundary. So does a mount through which the Docker client itself could be rewritten, or what a
+  rootless daemon keeps: the invoking user owns that, and the daemon starts containers from it.
 
 ## Considered Options
 
@@ -66,9 +78,13 @@ Under the kernel mechanism nothing changes, and the retirement stands.
   would have to put in an image it does not choose. *A socket opened inside the container's
   namespace* needs privilege on the host. The gateway of a network made for the run is reachable
   by exactly the container, unprivileged, and dies with the run.
-- **A rootless daemon.** It is the better daemon to stand behind, and its networks live in a
-  namespace of its own, so their gateway is not an address the supervisor can bind. It refuses,
-  saying so, rather than falling back to a wider listener.
+- **How to listen for a rootless daemon.** It is the better daemon to stand behind: whoever may use a
+  rootful one is root on the host. *A published port, or a listener on the host the namespace can
+  reach*, serves more than the run's network, and `--internal` stops the container reaching it.
+  *A supervisor that enters the namespace itself* could not dial from the host, nor leave again.
+  *A relay running there* would be one more process to end with the run, and would hide which
+  container a connection is from. A socket passed back is none of these: no process stays, and the
+  peer's address is the container's own.
 - **Flags on `playpen run`.** The policy is the one place a boundary is declared, and `explain` and
   `check` could not see a flag.
 - **`docker run --rm`.** The daemon removes a container that exits. It does nothing for one whose
@@ -83,6 +99,14 @@ Under the kernel mechanism nothing changes, and the retirement stands.
 
 ## Consequences
 
+- **The namespace is found through the process that serves the daemon's socket**, as the kernel names
+  it. Docker by default leaves a rootless daemon itself in the host's network namespace
+  (RootlessKit's `--detach-netns`) and keeps the other in a file under RootlessKit's state directory,
+  which the daemon's environment names. Without that option it is the daemon's own. Where neither
+  is a namespace but the host's, as when the socket is served through a relay, the run refuses.
+- **An agent that refuses to run as root refuses under a rootless daemon**, though its root is only
+  the invoking user. A profile that names another `user` gives that up for an agent that cannot
+  write the roots.
 - **What is run as the client is the caller's; what it is told is not.** Only the question "which
   daemon" uses the caller's Docker configuration. Every other command names that daemon and an
   empty configuration, because the operator's own can hold proxy settings, credentials and all,
@@ -104,7 +128,8 @@ Under the kernel mechanism nothing changes, and the retirement stands.
 - **Exclusions and `--trace-denials` refuse.** A mount has nothing to subtract with, and Docker logs
   no denial.
 - **Residuals** ([spec §18](../spec.md#18-named-residuals)): a service on the host that listens on
-  every interface is reachable at the gateway, round the proxy, and a unix socket under a mount is
+  every interface is reachable at the gateway, round the proxy (under a rootless daemon, only one
+  in its namespace, such as another container's published port), and a unix socket under a mount is
   reachable whatever the mount's mode. Either can act for the container: a host resolver looks names
   up for it, and a nix daemon fetches. A kill that takes the supervisor
   and the reaper together leaves a container, which has no egress and no credential, since both
