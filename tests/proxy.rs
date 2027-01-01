@@ -44,7 +44,7 @@ fn with_routes(fx: &Fixture, credentials: serde_json::Value) -> PathBuf {
             "version": 1,
             "minters": {"m": {"command": [
                 os_bin("sh"), "-c",
-                r#"cat >/dev/null; printf '{"token":"s3cret","expires_at":"2027-01-01T00:00:00Z"}'"#,
+                r#"cat >/dev/null; printf '{"token":"s3cret","expires_at":"2100-01-01T00:00:00Z"}'"#,
             ]}},
             "workspaces": {"w": {"roots": [{"path": fx.root(), "mode": "readwrite"}]}},
             "profiles": {"p": {

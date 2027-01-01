@@ -1448,7 +1448,7 @@ mod tests {
     fn a_renewal_is_handed_the_launchs_own_request() {
         let seen = tempfile::NamedTempFile::new().expect("a file");
         let script = format!(
-            r#"cat > {}; printf '{{"token":"renewed","expires_at":"2030-01-01T00:00:00Z"}}'"#,
+            r#"cat > {}; printf '{{"token":"renewed","expires_at":"2100-01-01T00:00:00Z"}}'"#,
             seen.path().display(),
         );
         let declared = minter(&script, None);
@@ -1502,8 +1502,8 @@ mod tests {
         let mut credentials = credentials;
         renewed.expiry.truncate(1);
         renewed.apply(&mut credentials);
-        assert_eq!(credentials[0].expires_at, "2030-01-01T00:00:00Z");
-        assert_eq!(credentials[0].recorded().expires_at, "2030-01-01T00:00:00Z");
+        assert_eq!(credentials[0].expires_at, "2100-01-01T00:00:00Z");
+        assert_eq!(credentials[0].recorded().expires_at, "2100-01-01T00:00:00Z");
     }
 
     /// A profile with no credential route has nothing to renew, so no thread is started.

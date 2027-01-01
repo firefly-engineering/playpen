@@ -48,7 +48,7 @@ fn with_minter(fx: &Fixture, name: &str, script: &str, timeout: Option<u64>) -> 
 /// root so the test can read what the contract put there.
 fn echoes_stdin(fx: &Fixture) -> String {
     format!(
-        r#"cat > {}/minter-stdin.json; printf '{{"token":"s3cret-not-in-the-record","expires_at":"2027-01-01T00:00:00Z"}}'"#,
+        r#"cat > {}/minter-stdin.json; printf '{{"token":"s3cret-not-in-the-record","expires_at":"2100-01-01T00:00:00Z"}}'"#,
         fx.root().display()
     )
 }
@@ -90,7 +90,7 @@ fn a_profile_route_is_minted_before_the_launch_and_recorded_without_its_token() 
             "host": "api.anthropic.com",
             "path_prefix": "/",
             "minter": "anthropic",
-            "expires_at": "2027-01-01T00:00:00Z",
+            "expires_at": "2100-01-01T00:00:00Z",
             // Nothing renewed it: the run was over before its own life was.
             "renewals": [],
             "from": "profile:p.credentials[0]",
@@ -342,7 +342,7 @@ fn each_workspace_route_is_minted_with_its_own_forge_scope() {
     // One minter for every route, appending what it was handed to one file: the request already
     // ends in a newline, and minting is sequential, so the file is one request per line.
     let script = format!(
-        r#"cat >> {}/requests.jsonl; printf '{{"token":"t","expires_at":"2027-01-01T00:00:00Z"}}'"#,
+        r#"cat >> {}/requests.jsonl; printf '{{"token":"t","expires_at":"2100-01-01T00:00:00Z"}}'"#,
         fx.root().display()
     );
     let policy = fx.policy_named(
@@ -474,7 +474,7 @@ fn with_revoker(fx: &Fixture, revoke: &Value) -> PathBuf {
             "version": 1,
             "minters": {"gh-app": {
                 "command": [os_bin("sh"), "-c",
-                    r#"cat >/dev/null; printf '{"token":"s3cret","expires_at":"2027-01-01T00:00:00Z"}'"#],
+                    r#"cat >/dev/null; printf '{"token":"s3cret","expires_at":"2100-01-01T00:00:00Z"}'"#],
                 "revoke": revoke,
                 "timeout": 2,
             }},
